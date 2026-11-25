@@ -11,8 +11,9 @@ the next lesson fits. Applies `R-code-version`, `R-code-tools` and `R-safe-forei
 
 ## Where it lives
 
-`teach-lessons` in `docs/ai/config.md` (§ Teaching) decides; a missing key counts as `local`, an
-unknown value as `local` with a one-line note.
+`teach-lessons` decides, the setting of this package (`packages.py settings teach`; the row sits in the block
+of the package `teach` in `docs/ai/config.md` § Packages); a missing row counts as `local`, an unknown value as
+`local` with a one-line note.
 
 | Value | Lessons and exercises | Learning record | Language |
 | :--- | :--- | :--- | :--- |
