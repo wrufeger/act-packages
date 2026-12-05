@@ -8,7 +8,9 @@ root at the zip root, sorted names, fixed timestamps, so a second run gives the 
 (per package: version, zip, sig, `contents`, `tools`, `stack` where the header has one, `red` where
 `maintainers/red.json` names the package) and `site/index.html`. With `--template` each package is first checked by that template's `packages.py plan`, run
 in a throwaway copy of the template's `.act/` folder; a refusal stops the build and prints the reasons.
-This tool never signs; the maintainers sign each zip afterwards.
+A zip that has a `.sig` is never rewritten: when its members equal what would be packed it is kept as it is, otherwise
+the build stops before writing anything and asks for a new version. This tool never signs; the maintainers sign each
+zip afterwards.
 """
 from __future__ import annotations
 
@@ -91,6 +93,24 @@ def package_files(folder: Path) -> List[Path]:
     """Every file of the package, sorted by its posix path; caches are left out."""
     files = [p for p in folder.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"]
     return sorted(files, key=lambda p: p.relative_to(folder).as_posix())
+
+
+def packed_members(folder: Path) -> Dict[str, bytes]:
+    """Member name -> bytes of what `build_zip` would pack for this folder."""
+    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in package_files(folder)}
+
+
+def differing_members(folder: Path, zip_path: Path) -> List[str]:
+    """Names of the members that differ between the zip and the package folder (timestamps, compression ignored)."""
+    wanted = packed_members(folder)
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            have = {i.filename: archive.read(i) for i in archive.infolist() if not i.is_dir()}
+    except zipfile.BadZipFile as error:
+        return [f"(the zip is unreadable: {error})"]
+    names = sorted(set(wanted) | set(have))
+    return [f"{n} ({'only in the zip' if n not in wanted else 'missing from the zip' if n not in have else 'content differs'})"
+            for n in names if wanted.get(n) != have.get(n)]
 
 
 def build_zip(folder: Path, target: Path) -> None:
@@ -221,6 +241,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         folders = sorted(p for p in (ROOT / "packages").iterdir() if p.is_dir()) if (ROOT / "packages").is_dir() else []
+        for leftover in [f for f in folders if not package_files(f)]:  # only caches left, e.g. after a branch switch
+            print(f"skipped packages/{leftover.name} (no files besides caches)")
+            folders.remove(leftover)
         infos = [read_package(folder) for folder in folders]
         if args.template:
             problems = check_with_template(Path(args.template).resolve(), folders)
@@ -237,14 +260,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     dist = ROOT / "dist"
     index: Dict[str, Dict[str, object]] = {}
     target = dist
+    signed: Dict[str, bool] = {}
+    refused: List[str] = []
+    for folder, info in zip(folders, infos):
+        name = f"{info['id']}-{info['version']}.zip"
+        zip_path = dist / name
+        signed[name] = zip_path.is_file() and (dist / f"{name}.sig").is_file()
+        if signed[name]:
+            different = differing_members(folder, zip_path)
+            if different:
+                refused.append(f"{info['id']} {info['version']}: dist/{name} is signed but the package changed in: "
+                               f"{', '.join(different)}; raise the version in package.md")
+    if refused:
+        print("build: nothing written.", *refused, sep=chr(10), file=sys.stderr)
+        return 1
     try:
         dist.mkdir(exist_ok=True)
         for folder, info in zip(folders, infos):
             name = f"{info['id']}-{info['version']}.zip"
             target = dist / name
-            build_zip(folder, target)
+            if signed[name]:
+                print(f"kept dist/{name} (signed, content equal)")
+            else:
+                build_zip(folder, target)
+                print(f"built dist/{name}")
             index[str(info["id"])] = index_entry(info, name, red)
-            print(f"built dist/{name}")
         target = dist / "index.json"
         write_text(target, json.dumps({"packages": index}, indent=2, sort_keys=True) + "\n")
         target = ROOT / "site" / "index.html"
