@@ -1,7 +1,7 @@
 ---
 id: teach
 version: 0.1.0
-requires-template: >=2.7.0
+requires-template: >=2.8.0
 tools: claude-code, codex, copilot, gemini, cursor
 license: MIT
 contains-code: no
