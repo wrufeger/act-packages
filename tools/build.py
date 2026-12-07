@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the package zips, `dist/index.json` and the catalogue page `site/index.html`.
 
-    python tools/build.py [--template <template checkout>]
+    python tools/build.py [--template <template checkout>] [--tag <release tag>]
 
 For every `packages/<id>/` this reads the header of `package.md`, writes `dist/<id>-<version>.zip` (the package
 root at the zip root, sorted names, fixed timestamps, so a second run gives the same bytes), then `dist/index.json`
@@ -10,13 +10,18 @@ root at the zip root, sorted names, fixed timestamps, so a second run gives the 
 in a throwaway copy of the template's `.act/` folder; a refusal stops the build and prints the reasons.
 A zip that has a `.sig` is never rewritten: when its members equal what would be packed it is kept as it is, otherwise
 the build stops before writing anything and asks for a new version. This tool never signs; the maintainers sign each
-zip afterwards.
+zip afterwards. The page shows, per package, its Contents text and the rules, skills, roles and scripts found in its
+folders, and the date of the release tag as build date: `--tag`, else the greatest tag on HEAD (date-named tags
+first, by date and number), else `not released`; the date of a date-named tag is its name, else the tagger date,
+else the commit's. Tags count only when this folder is the top of its own git repository.
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import html
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -24,7 +29,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
@@ -32,6 +37,11 @@ VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 REQUIRED = ("id", "version", "requires-template", "tools", "license", "contains-code")
 PLAN_TIMEOUT = 120
+GIT_TIMEOUT = 30
+RULE_HEADING_RE = re.compile(r"^## `(R-[^`]+)`", re.MULTILINE)
+SIDES = ("pre-template", "post-template")
+DATE_TAG_RE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(\.[0-9]+)?")
+NOT_RELEASED = "not released"
 
 
 class BuildError(Exception):
@@ -86,7 +96,131 @@ def read_package(folder: Path) -> Dict[str, object]:
         "code": header["contains-code"],
         "contents": " ".join(" ".join(contents).split()),
         "contents_text": "\n".join(line.rstrip() for line in contents).strip("\n"),
+        "units": package_units(folder),
     }
+
+
+def _names(folder: Path, pattern: str) -> List[str]:
+    return [path.name for path in folder.glob(pattern)]
+
+
+def package_units(folder: Path) -> Dict[str, List[str]]:
+    """Names of what the package holds, by group (`Rules`, `Skills`, `Roles`, `Scripts`); an empty group is left out.
+
+    Rules are the `R-...` ids of the `## ` headings in `rules/*.md` (the file name where a file has none), skills the
+    folders of `skills/` with a `SKILL.md`, roles the `agents/*.md`, scripts `install.py`, `scripts/*.py` and
+    `hooks/checks/*.py`, each on both sides `pre-template/` and `post-template/`."""
+    groups: Dict[str, Set[str]] = {"Rules": set(), "Skills": set(), "Roles": set(), "Scripts": set()}
+    if (folder / "install.py").is_file():
+        groups["Scripts"].add("install.py")
+    for side in SIDES:
+        base = folder / side
+        for path in (base / "rules").glob("*.md"):
+            ids = RULE_HEADING_RE.findall(path.read_text(encoding="utf-8", errors="replace"))
+            groups["Rules"].update(ids or [path.stem])
+        groups["Skills"].update(p.parent.name for p in (base / "skills").glob("*/SKILL.md"))
+        groups["Roles"].update(p.stem for p in (base / "agents").glob("*.md"))
+        groups["Scripts"].update(_names(base / "scripts", "*.py"))
+        groups["Scripts"].update(f"hooks/checks/{name}" for name in _names(base / "hooks" / "checks", "*.py"))
+    return {group: sorted(names) for group, names in groups.items() if names}
+
+
+def _git(*args: str) -> "subprocess.CompletedProcess[str]":
+    """Run `git -C <ROOT> <args>` (messages in English); the caller reads the return code, stdout and stderr. Git that
+    is missing, cannot be started or does not answer in time is a `BuildError` naming the command."""
+    command = " ".join(["git", "-C", str(ROOT), *args])
+    try:
+        return subprocess.run(["git", "-C", str(ROOT), *args], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT,
+                              env={**os.environ, "LC_ALL": "C"})
+    except OSError as error:
+        raise BuildError(f"`{command}` could not run: {error}") from error
+    except subprocess.TimeoutExpired as error:
+        raise BuildError(f"`{command}` did not answer within {GIT_TIMEOUT} seconds") from error
+
+
+def _git_failed(done: "subprocess.CompletedProcess[str]", *args: str) -> BuildError:
+    command = " ".join(["git", "-C", str(ROOT), *args])
+    return BuildError(f"`{command}` failed with exit code {done.returncode}: {done.stderr.strip() or '(no message)'}")
+
+
+def in_own_repository() -> bool:
+    """True when ROOT is the top folder of a git repository; a folder inside another repository, or none, is not (an
+    extracted copy must not take the tags of the repository around it). Any other git failure is a `BuildError`."""
+    done = _git("rev-parse", "--show-toplevel")
+    if done.returncode != 0:
+        if "not a git repository" in done.stderr:
+            return False
+        raise _git_failed(done, "rev-parse", "--show-toplevel")
+    top = done.stdout.strip()
+    return bool(top) and os.path.exists(top) and os.path.samefile(top, ROOT)
+
+
+def tag_name_date(tag: str) -> Optional[str]:
+    """`YYYY-MM-DD` when the tag is named `YYYY-MM-DD` or `YYYY-MM-DD.N` with a real calendar date, else None."""
+    match = DATE_TAG_RE.fullmatch(tag)
+    if match is None:
+        return None
+    try:
+        datetime.date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+    return match.group(1)
+
+
+def tag_rank(tag: str) -> Tuple[int, str, int, str]:
+    """Sort key, greatest wins: a date-named tag beats any other name, by date, then by the number after the dot
+    (`.10` beats `.9`, no number is lowest); other names by name."""
+    date = tag_name_date(tag)
+    if date is None:
+        return (0, "", 0, tag)
+    suffix = DATE_TAG_RE.fullmatch(tag).group(2)  # type: ignore[union-attr]
+    return (1, date, int(suffix[1:]) if suffix else -1, tag)
+
+
+def release_tag(option: Optional[str]) -> Optional[str]:
+    """The release tag, or None when there is none. `--tag <name>` must be an existing tag (exact name, no pattern).
+    Without it, of the tags on HEAD the greatest: date-named tags (`YYYY-MM-DD`, `YYYY-MM-DD.N`) by date and number,
+    ahead of every other name, which go by name. Tags count only when ROOT is the top folder of its own repository."""
+    if not in_own_repository():
+        if option:
+            raise BuildError(f"--tag {option}: {ROOT} is not the top folder of a git repository")
+        return None
+    if option:
+        ref = f"refs/tags/{option}"
+        done = _git("rev-parse", "--verify", "-q", ref)
+        if done.returncode == 0:
+            return option
+        if done.stderr.strip():
+            raise _git_failed(done, "rev-parse", "--verify", "-q", ref)
+        raise BuildError(f"--tag {option}: no such tag in {ROOT}")
+    if _git("rev-parse", "--verify", "-q", "HEAD").returncode != 0:  # a repository without a commit
+        return None
+    done = _git("tag", "--points-at", "HEAD")
+    if done.returncode != 0:
+        raise _git_failed(done, "tag", "--points-at", "HEAD")
+    tags = done.stdout.split()
+    return max(tags, key=tag_rank) if tags else None
+
+
+def tag_date(tag: str) -> str:
+    """`YYYY-MM-DD` of a tag that exists: the date in its name when it is date-named, else the tagger date of an annotated
+    tag, else (lightweight) the date of the tagged commit."""
+    named = tag_name_date(tag)
+    if named is not None:
+        return named
+    args = ("for-each-ref", "--format=%(taggerdate:short)|%(committerdate:short)", f"refs/tags/{tag}")
+    done = _git(*args)
+    if done.returncode != 0:
+        raise _git_failed(done, *args)
+    lines = done.stdout.splitlines()
+    if len(lines) != 1:
+        raise BuildError(f"tag {tag}: expected one ref, git answered {len(lines)} lines for `refs/tags/{tag}`")
+    tagger, _, committer = lines[0].partition("|")
+    date = tagger or committer
+    if not date:
+        raise BuildError(f"tag {tag}: git gives neither a tagger date nor a commit date")
+    return date
 
 
 def package_files(folder: Path) -> List[Path]:
@@ -186,18 +320,23 @@ def index_entry(info: Dict[str, object], zip_name: str, red: Dict[str, str]) -> 
     return entry
 
 
-def render_site(packages: List[Dict[str, object]], red: Dict[str, str]) -> str:
-    """The catalogue page: plain HTML and CSS, no external resources."""
+def render_site(packages: List[Dict[str, object]], red: Dict[str, str], release: Optional[str] = None,
+                built: Optional[str] = None) -> str:
+    """The catalogue page: plain HTML and CSS, no external resources. `release` is the tag and `built` its date; without
+    a date the page says `not released`. Every text taken from a package or the repository is escaped."""
     esc = html.escape
+    stamp = f"{esc(built)} (release {esc(release or '')})" if built else NOT_RELEASED
     cards: List[str] = []
     for pkg in packages:
         reason = red.get(str(pkg["id"]))
         mark = f'<p class="red">RED: {esc(reason)}</p>' if reason is not None else ""
+        units = "".join(f"<dt>{esc(group)}</dt><dd>{esc(', '.join(names))}</dd>"
+                        for group, names in pkg["units"].items())  # type: ignore[attr-defined]
         cards.append(
             f'<section class="pkg{" is-red" if reason is not None else ""}" id="{esc(str(pkg["id"]))}">'
             f'<h2>{esc(str(pkg["id"]))} <small>{esc(str(pkg["version"]))}</small></h2>{mark}'
             f'<p>{esc(str(pkg["contents"]))}</p>'
-            "<dl>"
+            f"<dl>{units}"
             f'<dt>Tools</dt><dd>{esc(", ".join(pkg["tools"]))}</dd>'  # type: ignore[arg-type]
             f'<dt>License</dt><dd>{esc(str(pkg["license"]))}</dd>'
             f'<dt>Contains code</dt><dd>{esc(str(pkg["code"]))}</dd>'
@@ -217,6 +356,7 @@ def render_site(packages: List[Dict[str, object]], red: Dict[str, str]) -> str:
         "dl{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem}dt{font-weight:bold}dd{margin:0}\n"
         "small{color:#555}\n"
         "</style>\n</head>\n<body>\n<h1>act packages</h1>\n"
+        f"<p>Build date: {stamp}</p>\n"
         "<p>Packages for the agentic coding template, from template v2.7.0 on. Fetch one with "
         "<code>packages.py fetch &lt;id&gt;</code>, then read the plan from <code>packages.py add &lt;id&gt;</code> "
         "before you say yes.</p>\n"
@@ -238,6 +378,8 @@ def write_text(path: Path, text: str) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Build package zips, dist/index.json and site/index.html.")
     parser.add_argument("--template", help="a template checkout: run its packages.py plan on every package first")
+    parser.add_argument("--tag", help="the release tag whose date is the build date "
+                                      "(default: the greatest tag on HEAD; none: the page says 'not released')")
     args = parser.parse_args(argv)
     try:
         folders = sorted(p for p in (ROOT / "packages").iterdir() if p.is_dir()) if (ROOT / "packages").is_dir() else []
@@ -254,6 +396,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         unknown = sorted(set(red) - {str(i["id"]) for i in infos})
         if unknown:
             raise BuildError(f"maintainers/red.json names packages that do not exist: {', '.join(unknown)}")
+        tag = release_tag(args.tag)
+        built = tag_date(tag) if tag else None
     except (BuildError, OSError, ValueError) as error:
         print(f"build: {error}", file=sys.stderr)
         return 1
@@ -288,7 +432,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         target = dist / "index.json"
         write_text(target, json.dumps({"packages": index}, indent=2, sort_keys=True) + "\n")
         target = ROOT / "site" / "index.html"
-        write_text(target, render_site(infos, red))
+        write_text(target, render_site(infos, red, tag, built))
     except OSError as error:
         print(f"build: cannot write {target}: {error}", file=sys.stderr)
         return 1

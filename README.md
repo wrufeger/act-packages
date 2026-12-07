@@ -38,7 +38,10 @@ plan you saw.
 
 The catalogue is the Pages site of this repository, built by `tools/build.py` from `packages/`: one entry per package
 with version, contents, tools, license, whether it contains code, the template version it needs and a red mark with a
-reason when the maintainers list one (`maintainers/red.json`). Nothing else marks a package red.
+reason when the maintainers list one (`maintainers/red.json`). Nothing else marks a package red. The page also lists, per
+package, the rules, skills, roles and scripts that `build.py` finds in its folders (`pre-template/`, `post-template/`,
+`install.py`), and its build date is the date of the release tag (`--tag <name>`, else the greatest tag on HEAD; with no
+tag the page says `not released`).
 
 The same facts are in `dist/index.json`, which `packages.py index` and `packages.py fetch` read. Per package it holds
 `version`, `zip` and `sig` (what `fetch` needs) and, where the package has them, `contents` (the text of its
