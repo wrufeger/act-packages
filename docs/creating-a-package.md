@@ -5,6 +5,6 @@ which checks it and prints what installing it would do; it writes nothing and ru
 `packages/example/`.
 
 The full guide to creating, checking and submitting a package is on the documentation site, in English and German:
-<https://wrufeger.github.io/agentic-coding-template-docs/guides/packages/>.
+<https://wrufeger.github.io/agentic-coding-template-docs/technical/packages/building/>.
 
 The package format, field by field: <https://wrufeger.github.io/agentic-coding-template-docs/reference/package-format/>.

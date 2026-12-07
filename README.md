@@ -6,12 +6,21 @@ and check modules into a project that runs on the template, without changing the
 
 - Template: <https://github.com/wrufeger/agentic-coding-template>
 - Packages on the documentation site, English and German: <https://wrufeger.github.io/agentic-coding-template-docs/packages/>
-- Guide to using, creating and submitting packages: <https://wrufeger.github.io/agentic-coding-template-docs/guides/packages/>
+- Using packages: <https://wrufeger.github.io/agentic-coding-template-docs/guides/packages/>
+- Creating, checking and submitting a package: <https://wrufeger.github.io/agentic-coding-template-docs/technical/packages/building/>
 - Package format: <https://wrufeger.github.io/agentic-coding-template-docs/reference/package-format/>
 
 ## Getting a package
 
-In a project on the template, either ask the assistant with the `/act-packages` skill, or run the steps yourself:
+In a project on the template, ask the assistant:
+
+```
+/act-packages                  # what is installed, what this repository offers
+/act-packages add <id>         # shows the plan and the diff, installs after your yes
+/act-packages remove <id>      # the same in reverse
+```
+
+Or run the steps yourself:
 
 ```
 python .act/scripts/packages.py fetch <id>              # downloads <id>-<version>.zip and its .sig, activates nothing
