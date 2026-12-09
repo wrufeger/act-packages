@@ -67,11 +67,11 @@ commit or a log except masked, it is kept in a gitignored place, and only the fi
 
 ## `R-homenet-handoff` — Hand over what the assistant may not do
 
-summary: a step the assistant may not take becomes an owner todo with commands, order and reason; a blocked approved write goes as a file, never retried
+summary: a step the assistant may not take becomes an owner todo with commands and order, a reason only where needed; a blocked approved write goes as a file, never retried
 
 When an action is not the assistant's to take (hard core without approval, no table entry, an OAuth login in a
 browser) or a tool's safeguard stops an approved write, the step goes to the owner as a todo: what to run on which
-host, in what sequence, and why. A blocked approved write is written out as a change file for the owner to apply;
+host and in what sequence; a reason only where the owner needs it to decide. A blocked approved write is written out as a change file for the owner to apply;
 it is never reworded and retried (`R-safe-block`).
 
 ## `R-safe-approval` — Approval before anything irreversible or outward-facing
