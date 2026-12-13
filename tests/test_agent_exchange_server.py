@@ -1,4 +1,4 @@
-"""Tests of the exchange server: the real server in a thread, on EXCHANGE_TEST_PORT (default 0 = a free port).
+"""Tests of the agent exchange server: the real server in a thread, on AGENT_EXCHANGE_TEST_PORT (default 0 = a free port).
 
 Every test uses its own data folder under a temporary directory and stops its server in the cleanup.
 """
@@ -19,15 +19,15 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from unittest import mock
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "packages" / "exchange" / "post-template" / "scripts"
+SCRIPTS = Path(__file__).resolve().parents[1] / "packages" / "agent-exchange" / "post-template" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-import exchange_server  # noqa: E402
-import exchange_store  # noqa: E402
-from exchange_server import ExchangeServer  # noqa: E402
-from exchange_store import ExchangeStore  # noqa: E402
+import agent_exchange_server  # noqa: E402
+import agent_exchange_store  # noqa: E402
+from agent_exchange_server import AgentExchangeServer  # noqa: E402
+from agent_exchange_store import AgentExchangeStore  # noqa: E402
 
-TEST_PORT = int(os.environ.get("EXCHANGE_TEST_PORT", "0"))
+TEST_PORT = int(os.environ.get("AGENT_EXCHANGE_TEST_PORT", "0"))
 Response = Tuple[int, Dict[str, str], bytes]
 
 
@@ -36,13 +36,13 @@ class ServerTestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self._tmp.cleanup)
         self.data_dir = Path(self._tmp.name) / "data"
-        self.store = ExchangeStore(self.data_dir)
+        self.store = AgentExchangeStore(self.data_dir)
         self.tokens = {"alpha": self.store.add_project("alpha", "Alpha App"),
                        "beta": self.store.add_project("beta")}
-        self.server = ExchangeServer(self.store, TEST_PORT, ui_key="test-ui-key")
+        self.server = AgentExchangeServer(self.store, TEST_PORT, ui_key="test-ui-key")
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05},
-                                       name="exchange-test", daemon=True)
+                                       name="agent-exchange-test", daemon=True)
         self.thread.start()
         self.addCleanup(self.server.stop, self.thread)
 
@@ -124,7 +124,7 @@ class McpTests(ServerTestCase):
             _, _, raw = self.rpc("initialize", {"protocolVersion": wanted})
             result = json.loads(raw)["result"]
             self.assertEqual(result["protocolVersion"], expected)
-            self.assertEqual(result["serverInfo"]["name"], "exchange")
+            self.assertEqual(result["serverInfo"]["name"], "agent-exchange")
 
     def test_tools_list_has_six_tools(self) -> None:
         _, _, raw = self.rpc("tools/list")
@@ -252,7 +252,7 @@ class GuardTests(ServerTestCase):
         self.assertEqual(self.rpc("ping")[0], 200)
 
     def test_body_over_limit_is_413(self) -> None:
-        big = b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"' + b"x" * exchange_server.MAX_BODY + b'"}}'
+        big = b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"' + b"x" * agent_exchange_server.MAX_BODY + b'"}}'
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.tokens['alpha']}"}
         self.assertEqual(self.request("POST", "/mcp", big, headers)[0], 413)
 
@@ -280,7 +280,7 @@ class UiTests(ServerTestCase):
             self.assertEqual(status, 401)
             for text in (b"Alpha App", b"Plain question", b"alpha"):
                 self.assertNotIn(text, raw)
-        self.assertEqual(self.request("GET", "/", headers={"Cookie": "exchange_session=forged"})[0], 401)
+        self.assertEqual(self.request("GET", "/", headers={"Cookie": "agent_exchange_session=forged"})[0], 401)
 
     def test_wrong_login_key_sets_no_cookie(self) -> None:
         for path in ("/login?key=wrong", "/login", "/login?key="):
@@ -311,7 +311,7 @@ class UiTests(ServerTestCase):
         cookie = self.login()
         status, headers, raw = self.request("GET", "/", headers=cookie)
         self.assertEqual(status, 200)
-        self.assertEqual(headers["content-security-policy"], exchange_server.CSP)
+        self.assertEqual(headers["content-security-policy"], agent_exchange_server.CSP)
         self.assertIn(b"Alpha App", raw)
         _, _, raw = self.request("GET", "/p/alpha", headers=cookie)
         self.assertIn(b"Plain question", raw)
@@ -377,7 +377,7 @@ class CommandLineTests(unittest.TestCase):
     def run_main(self, *argv: str) -> Tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = exchange_server.main(list(argv))
+            code = agent_exchange_server.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 
     def test_data_folder_inside_git_work_tree_is_refused(self) -> None:
@@ -391,19 +391,19 @@ class CommandLineTests(unittest.TestCase):
     def test_add_list_remove_project_stores_only_hash(self) -> None:
         data = self.root / "data"
         # the temporary folder of a test run may itself lie in a work tree: only the check is switched off here
-        with mock.patch.object(exchange_store, "git_worktree_of", return_value=None):
+        with mock.patch.object(agent_exchange_store, "git_worktree_of", return_value=None):
             code, out, _ = self.run_main("--add-project", "my-app", "--name", "My App", "--port", "8771",
                                          "--data-dir", str(data))
             self.assertEqual(code, 0)
-            found = re.search(r"ACT_EXCHANGE_TOKEN_MY_APP=(\S+)", out)
+            found = re.search(r"ACT_AGENT_EXCHANGE_TOKEN_MY_APP=(\S+)", out)
             assert found is not None
             token = found.group(1)
-            self.assertIn("${ACT_EXCHANGE_TOKEN_MY_APP}", out)
+            self.assertIn("${ACT_AGENT_EXCHANGE_TOKEN_MY_APP}", out)
             self.assertIn("http://127.0.0.1:8771/mcp", out)
             blob = b"".join(p.read_bytes() for p in data.iterdir() if p.is_file())
             self.assertNotIn(token.encode(), blob)
-            self.assertIn(exchange_store.hash_token(token).encode(), blob)
-            self.assertEqual(ExchangeStore(data).authenticate(token), "my-app")
+            self.assertIn(agent_exchange_store.hash_token(token).encode(), blob)
+            self.assertEqual(AgentExchangeStore(data).authenticate(token), "my-app")
             code, out, _ = self.run_main("--list-projects", "--data-dir", str(data))
             self.assertIn("my-app\tMy App", out)
             self.assertNotIn(token, out)
@@ -414,18 +414,18 @@ class CommandLineTests(unittest.TestCase):
 
     def test_environment_variable_is_the_data_folder(self) -> None:
         data = self.root / "envdata"
-        with mock.patch.object(exchange_store, "git_worktree_of", return_value=None), \
-                mock.patch.dict(os.environ, {"ACT_EXCHANGE_HOME": str(data)}):
+        with mock.patch.object(agent_exchange_store, "git_worktree_of", return_value=None), \
+                mock.patch.dict(os.environ, {"ACT_AGENT_EXCHANGE_HOME": str(data)}):
             self.assertEqual(self.run_main("--add-project", "env-app")[0], 0)
-        self.assertIn("env-app", [p["id"] for p in ExchangeStore(data).list_projects()])
+        self.assertIn("env-app", [p["id"] for p in AgentExchangeStore(data).list_projects()])
 
     def test_port_in_use_gives_clear_message(self) -> None:
-        store = ExchangeStore(self.root / "data")
-        first = ExchangeServer(store, 0)
+        store = AgentExchangeStore(self.root / "data")
+        first = AgentExchangeServer(store, 0)
         try:
             err = io.StringIO()
             with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-                code = exchange_server.cmd_start(store, first.server_address[1])
+                code = agent_exchange_server.cmd_start(store, first.server_address[1])
             self.assertEqual(code, 1)
             self.assertIn("already in use", err.getvalue())
         finally:

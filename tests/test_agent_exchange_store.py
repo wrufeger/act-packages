@@ -1,4 +1,4 @@
-"""Tests of the exchange store: projects, entries, answers, messages. Everything runs in a temporary folder."""
+"""Tests of the agent exchange store: projects, entries, answers, messages. Everything runs in a temporary folder."""
 from __future__ import annotations
 
 import sys
@@ -7,11 +7,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "packages" / "exchange" / "post-template" / "scripts"
+SCRIPTS = Path(__file__).resolve().parents[1] / "packages" / "agent-exchange" / "post-template" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-import exchange_store  # noqa: E402
-from exchange_store import ExchangeStore, StoreError  # noqa: E402
+import agent_exchange_store  # noqa: E402
+from agent_exchange_store import AgentExchangeStore, StoreError  # noqa: E402
 
 
 class StoreTestCase(unittest.TestCase):
@@ -19,7 +19,7 @@ class StoreTestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name) / "data"
-        self.store = ExchangeStore(self.dir)
+        self.store = AgentExchangeStore(self.dir)
         self.token_a = self.store.add_project("alpha", "Alpha")
         self.token_b = self.store.add_project("beta")
 
@@ -35,7 +35,7 @@ class ProjectTests(StoreTestCase):
     def test_only_hash_in_database_files(self) -> None:
         blob = b"".join(p.read_bytes() for p in self.dir.iterdir() if p.is_file())
         self.assertNotIn(self.token_a.encode(), blob)
-        self.assertIn(exchange_store.hash_token(self.token_a).encode(), blob)
+        self.assertIn(agent_exchange_store.hash_token(self.token_a).encode(), blob)
 
     def test_add_validates_and_refuses_duplicates(self) -> None:
         for bad in ("", "Big", "-x", "a b", "a" * 65, None):
@@ -54,12 +54,12 @@ class ProjectTests(StoreTestCase):
         self.assertEqual(self.store.latest_messages(), [])
 
     def test_env_name(self) -> None:
-        self.assertEqual(exchange_store.env_name("my-app.v2"), "ACT_EXCHANGE_TOKEN_MY_APP_V2")
+        self.assertEqual(agent_exchange_store.env_name("my-app.v2"), "ACT_AGENT_EXCHANGE_TOKEN_MY_APP_V2")
 
     def test_git_worktree_of(self) -> None:
         repo = Path(self._tmp.name) / "repo"
         (repo / ".git").mkdir(parents=True)
-        self.assertEqual(exchange_store.git_worktree_of(repo / "deep" / "data"), repo.resolve())
+        self.assertEqual(agent_exchange_store.git_worktree_of(repo / "deep" / "data"), repo.resolve())
 
 
 class EntryTests(StoreTestCase):
@@ -183,7 +183,7 @@ class MessageTests(StoreTestCase):
                 self.store.send_message("alpha", "beta", subject, body)
 
     def test_cap_drops_oldest_read_first(self) -> None:
-        with mock.patch.object(exchange_store, "MAX_KEPT_MESSAGES", 3):
+        with mock.patch.object(agent_exchange_store, "MAX_KEPT_MESSAGES", 3):
             first = self.store.send_message("alpha", "beta", "m1", "b")
             self.store.send_message("alpha", "beta", "m2", "b")
             self.store.read_messages("beta")  # m1 and m2 are read now

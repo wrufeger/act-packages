@@ -1,4 +1,4 @@
-"""SQLite store of the exchange package: projects, open entries (questions and todos), messages.
+"""SQLite store of the agent-exchange package: projects, open entries (questions and todos), messages.
 
 Standard library only. One connection per call, guarded by one lock, so the store is safe with a threading HTTP
 server. Only the SHA-256 of a project token is stored; the token itself exists once, as the result of `add_project`.
@@ -80,12 +80,12 @@ def hash_token(token: str) -> str:
 
 def env_name(project_id: str) -> str:
     """Name of the environment variable that holds the token of a project."""
-    return "ACT_EXCHANGE_TOKEN_" + re.sub(r"[^A-Z0-9_]", "_", project_id.upper())
+    return "ACT_AGENT_EXCHANGE_TOKEN_" + re.sub(r"[^A-Z0-9_]", "_", project_id.upper())
 
 
 def default_data_dir() -> Path:
-    override = os.environ.get("ACT_EXCHANGE_HOME")
-    return Path(override) if override else Path.home() / ".act-exchange"
+    override = os.environ.get("ACT_AGENT_EXCHANGE_HOME")
+    return Path(override) if override else Path.home() / ".act-agent-exchange"
 
 
 def git_worktree_of(path: Path) -> Optional[Path]:
@@ -134,7 +134,7 @@ def _entries(value: Any, name: str) -> Dict[str, str]:
     return out
 
 
-class ExchangeStore:
+class AgentExchangeStore:
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -142,7 +142,7 @@ class ExchangeStore:
             os.chmod(self.data_dir, 0o700)
         except OSError:
             pass
-        self.path = self.data_dir / "exchange.db"
+        self.path = self.data_dir / "agent-exchange.db"
         self._lock = threading.Lock()
         with closing(self._connect()) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
