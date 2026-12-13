@@ -95,6 +95,23 @@ class ServerTestCase(unittest.TestCase):
             headers["Origin"] = f"http://127.0.0.1:{self.port}" if origin == "local" else origin
         return self.request("POST", path, urlencode(fields).encode(), headers)
 
+    def save_json(self, path: str, fields: Dict[str, str]) -> Tuple[int, Any]:
+        """A form post as the page script sends it: Accept JSON; returns the status and the decoded body."""
+        status, _, raw = self.post_form(path, fields, extra={"Accept": "application/json"})
+        return status, json.loads(raw)
+
+    def save_json_with(self, path: str, fields: Dict[str, str], extra: Optional[Dict[str, str]] = None,
+                       origin: Optional[str] = "local") -> Tuple[int, Any]:
+        status, _, raw = self.post_form(path, fields, {"Accept": "application/json", **(extra or {})}, origin)
+        return status, json.loads(raw)
+
+    def live(self, path: str) -> Dict[str, Dict[str, str]]:
+        """The entries of a live endpoint by key."""
+        status, headers, raw = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["content-type"].startswith("application/json"))
+        return {e["key"]: e for e in json.loads(raw)["entries"]}
+
     def answer_in_ui(self, entry_id: str, text: str, project: str = "alpha") -> None:
         status, headers, _ = self.post_form(f"/p/{project}/answer", {"id": entry_id, "answer": text})
         self.assertEqual((status, headers["location"]), (303, f"/p/{project}"))
@@ -201,12 +218,40 @@ class GuardTests(ServerTestCase):
         bad = ["/mcp", "/mcp/", "/mcp/Big", "/mcp/-x", "/mcp/a%20b", "/mcp/alpha/", "/mcp/alpha/more",
                "/mcp/" + "a" * 65]
         for path in bad:
-            for method, body in (("POST", b'{"jsonrpc":"2.0","id":1,"method":"ping"}'), ("GET", None)):
+            for method, body in (("POST", b'{"jsonrpc":"2.0","id":1,"method":"ping"}'), ("GET", None),
+                                 ("PUT", b"{}"), ("DELETE", None)):
                 status, _, raw = self.request(method, path, body, {"Content-Type": "application/json"})
-                self.assertEqual((path, status), (path, 404))
+                self.assertEqual((path, method, status), (path, method, 404))
                 self.assertIn(b"/mcp/<project-id>", raw)
+                if method != "GET":  # a JSON caller gets a JSON-RPC error
+                    self.assertEqual(json.loads(raw)["error"]["message"], agent_exchange_server.MCP_FORM)
         self.assertEqual({p["id"] for p in self.store.list_projects()}, {"alpha", "beta"})  # nothing registered
         self.assertEqual(self.rpc("ping", project="a" * 64)[0], 200)  # the longest valid id
+
+    def test_post_to_other_paths_is_404_with_the_mcp_hint(self) -> None:
+        for path in ("/", "/MCP/alpha", "/messages", "/p/alpha", "/app.js", "/nothing"):
+            status, _, raw = self.request("POST", path, b"{}", {"Content-Type": "application/json"})
+            self.assertEqual((path, status), (path, 404))
+            self.assertEqual(json.loads(raw)["error"]["message"], agent_exchange_server.MCP_FORM)
+            status, headers, raw = self.post_form(path, {"a": "b"}, origin=None)  # no Origin: still 404, not 403
+            self.assertEqual((path, status), (path, 404))
+            self.assertTrue(headers["content-type"].startswith("text/plain"))
+            self.assertIn(b"/mcp/<project-id>", raw)
+        self.assertEqual({p["id"] for p in self.store.list_projects()}, {"alpha", "beta"})
+
+    def test_project_limit_is_403_and_registers_nothing(self) -> None:
+        for number in range(agent_exchange_store.MAX_PROJECTS - 2):
+            self.store.register_project(f"p{number}")
+        self.assertEqual(len(self.store.list_projects()), 100)
+        status, _, raw = self.rpc("ping", project="one-too-many")
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(raw)["error"]["message"],
+                         "project limit reached (100 projects); remove one with --remove-project <id>")
+        self.assertEqual(len(self.store.list_projects()), 100)
+        self.assertFalse(self.store.project_exists("one-too-many"))
+        self.assertEqual(self.rpc("ping", project="alpha")[0], 200)  # a known project still works
+        self.assertTrue(self.store.remove_project("p0"))
+        self.assertEqual(self.rpc("ping", project="one-too-many")[0], 200)
 
     def test_foreign_host_and_origin_on_mcp_are_403_and_register_nothing(self) -> None:
         for extra in ({"Host": "evil.example"}, {"Origin": "http://evil.example"}, {"Origin": "null"}):
@@ -256,6 +301,8 @@ class GuardTests(ServerTestCase):
             status, headers, _ = self.request(method, "/mcp/alpha")
             self.assertEqual(status, 405)
             self.assertEqual(headers["allow"], "POST")
+        for method in ("PUT", "DELETE"):  # no project id: not found, like POST and GET
+            self.assertEqual(self.request(method, "/mcp")[0], 404)
         self.assertEqual(self.request("POST", "/mcp/alpha", b"{}", {"Content-Type": "text/plain"})[0], 415)
         self.assertEqual(self.request("POST", "/mcp/alpha", b"{", {"Content-Type": "application/json"})[0], 400)
         self.assertEqual(self.request("POST", "/mcp/alpha", b"[]", {"Content-Type": "application/json"})[0], 400)
@@ -287,6 +334,10 @@ class UiTests(ServerTestCase):
             status, _, raw = self.post_form("/p/alpha/answer", fields, **kwargs)  # type: ignore[arg-type]
             self.assertEqual((kwargs, status), (kwargs, 403))
             self.assertTrue(raw.startswith(b"forbidden"))
+            if kwargs["origin"] is None:  # a foreign Origin is refused by the guard
+                status, body = self.save_json_with("/p/alpha/answer", fields, **kwargs)  # type: ignore[arg-type]
+                self.assertEqual((kwargs, status, body["ok"]), (kwargs, 403, False))  # the same refusal as JSON
+                self.assertTrue(body["error"].startswith("forbidden"))
         self.assertEqual(self.tool("fetch_answers")[0], [])  # nothing was stored
         self.assertEqual(self.post_form("/p/alpha/answer", fields)[0], 303)  # local Origin
         self.assertEqual(self.post_form("/p/alpha/answer", {**fields, "answer": "y"},
@@ -307,6 +358,9 @@ class UiTests(ServerTestCase):
     def test_pages_and_csp(self) -> None:
         status, headers, raw = self.request("GET", "/")
         self.assertEqual(status, 200)
+        self.assertEqual(headers["content-security-policy"],
+                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
+                         "form-action 'self'; frame-ancestors 'none'")
         self.assertEqual(headers["content-security-policy"], agent_exchange_server.CSP)
         self.assertIn(b"alpha", raw)
         _, _, raw = self.request("GET", "/p/alpha")
@@ -325,18 +379,154 @@ class UiTests(ServerTestCase):
         self.assertEqual(self.post_form("/p/alpha/todo", {"id": "Q1", "note": "x"})[0], 400)
         self.assertEqual(self.post_form("/p/nobody/answer", {"id": "Q1", "answer": "x"})[0], 400)
         self.assertEqual(self.post_form("/p/alpha/other", {})[0], 404)
+        # the same errors for the page script: the status of the form path, a JSON body
+        for path, fields in (("/p/alpha/answer", {"id": "Q99", "answer": "x"}), ("/p/alpha/todo", {"id": "Q1"}),
+                             ("/p/nobody/answer", {"id": "Q1", "answer": "x"})):
+            status, body = self.save_json(path, fields)
+            self.assertEqual((path, status, body["ok"]), (path, 400, False))
+            self.assertIn("no such", body["error"])
+        status, headers, raw = self.request("POST", "/p/alpha/answer", b"{}", {
+            "Origin": f"http://127.0.0.1:{self.port}", "Content-Type": "application/json",
+            "Accept": "application/json"})
+        self.assertEqual((status, json.loads(raw)["ok"]), (415, False))
+        status, body = self.save_json("/p/alpha/todo", {"id": "U1", "done": "1", "note": "n"})
+        self.assertEqual((status, body["ok"], body["version"]), (200, True, 2))
 
     def test_markdown_is_escaped(self) -> None:
-        evil = '<script>alert("x")</script> & <img src=x onerror=y>'
+        evil = '<script>alert("x")</script> & <img src=x onerror=y> [l](http://evil.example)'
         self.tool("report_state", {"questions": [{"id": "Q2", "markdown": evil}]})
         self.tool("send_message", {"to": "beta", "subject": "<b>subj</b>", "body": "<script>m()</script>"})
-        for path in ("/p/alpha", "/messages", "/"):
+        for path in ("/p/alpha", "/messages", "/", "/live/p/alpha"):
             raw = self.request("GET", path)[2].decode()
             self.assertNotIn("<script>", raw)
             self.assertNotIn("<img", raw)
             self.assertNotIn("<b>subj", raw)
+            self.assertNotIn("<a ", raw.replace('<a href="/', ""))  # no anchor but the page's own links
         page = self.request("GET", "/p/alpha")[2].decode()
         self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &lt;img", page)
+        self.assertIn("l (http://evil.example)", page)
+        for text in re.findall(r"<script[^>]*>", page):  # the only script tag loads the page script
+            self.assertEqual(text, '<script src="/app.js" defer>')
+
+    def test_pages_have_no_inline_script_or_handler(self) -> None:
+        self.tool("send_message", {"to": "beta", "subject": "s", "body": "b"})
+        for path in ("/", "/p/alpha", "/messages"):
+            raw = self.request("GET", path)[2].decode()
+            self.assertEqual(re.findall(r"<script[^>]*>[^<]*</script>", raw), ['<script src="/app.js" defer></script>'])
+            self.assertIsNone(re.search(r"\son[a-z]+=", raw), path)
+            self.assertIn("data-live=", raw)
+            self.assertIn("server not reachable", raw)
+
+    def test_question_text_is_rendered_with_badges_and_without_answer_label(self) -> None:
+        markdown = ("---\nid: Q1\ncreated: 2026-12-13T10:20:30\nsecret: hidden-key\n---\n# Title\n\n- **one**\n- two\n\n"
+                    "```\n**kept** <b>\n```\n\n**Answer:**\nthe label and this are cut")
+        self.tool("report_state", {"questions": [{"id": "Q1", "markdown": markdown}]})
+        page = self.request("GET", "/p/alpha")[2].decode()
+        self.assertIn('<span class="badge">Q1</span><span class="badge">2026-12-13 10:20</span>', page)
+        self.assertIn("<h3>Title</h3><ul><li><strong>one</strong></li><li>two</li></ul>", page)
+        self.assertIn("<pre><code>**kept** &lt;b&gt;</code></pre>", page)
+        for hidden in ("hidden-key", "the label and this are cut", "secret"):
+            self.assertNotIn(hidden, page)
+        self.assertIn('<span class="badge">U1</span></div>', page)  # no front matter: the reported id, no date
+
+    def test_app_js_and_its_headers(self) -> None:
+        status, headers, raw = self.request("GET", "/app.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "text/javascript; charset=utf-8")
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.assertIn(b"saving", raw)
+        self.assertEqual(self.request("GET", "/app.js", headers={"Host": "evil.example"})[0], 403)
+        self.assertEqual(self.request("GET", "/app.js", headers={"Origin": "http://evil.example"})[0], 403)
+
+    def test_live_endpoints_are_guarded_and_send_no_cors_headers(self) -> None:
+        for path in ("/live/projects", "/live/p/alpha", "/live/messages", "/app.js", "/"):
+            status, headers, _ = self.request("GET", path)
+            self.assertEqual(status, 200)
+            self.assertFalse([h for h in headers if h.startswith("access-control-")], path)
+            self.assertEqual(self.request("GET", path, headers={"Host": "evil.example"})[0], 403)
+            self.assertEqual(self.request("GET", path, headers={"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.request("GET", "/live/p/nobody")[0], 404)
+        self.assertEqual(self.request("GET", "/live/p/alpha/more")[0], 404)
+
+    def test_live_project_entries_follow_the_server(self) -> None:
+        first = self.live("/live/p/alpha")
+        self.assertEqual(list(first), ["question:Q1", "todo:U1"])  # server order: questions, then todos
+        self.assertIn('data-key="question:Q1" data-rev="' + first["question:Q1"]["rev"] + '"',
+                      first["question:Q1"]["html"])
+        self.assertIn("Plain question", first["question:Q1"]["html"])
+        self.tool("report_state", {"questions": [{"id": "Q2", "markdown": "New one"}]})  # a new entry appears
+        second = self.live("/live/p/alpha")
+        self.assertEqual(list(second), ["question:Q1", "question:Q2", "todo:U1"])
+        self.assertEqual(second["question:Q1"]["rev"], first["question:Q1"]["rev"])  # unchanged: same rev
+        self.answer_in_ui("Q1", "mine")  # the rev changes after a save, and the badge shows up
+        third = self.live("/live/p/alpha")
+        self.assertNotEqual(third["question:Q1"]["rev"], second["question:Q1"]["rev"])
+        self.assertIn("waiting for the project (version 1)", third["question:Q1"]["html"])
+        self.assertEqual(third["question:Q2"]["rev"], second["question:Q2"]["rev"])
+        self.tool("confirm_answers", {"items": [{"id": "Q1", "version": 1}]})  # confirmed: gone
+        self.assertEqual(list(self.live("/live/p/alpha")), ["question:Q2", "todo:U1"])
+
+    def test_live_rev_changes_with_each_part(self) -> None:
+        revs = [self.live("/live/p/alpha")["todo:U1"]["rev"]]
+        self.save_json("/p/alpha/todo", {"id": "U1", "note": "n"})
+        revs.append(self.live("/live/p/alpha")["todo:U1"]["rev"])
+        self.save_json("/p/alpha/todo", {"id": "U1", "note": "n", "done": "1"})
+        revs.append(self.live("/live/p/alpha")["todo:U1"]["rev"])
+        self.save_json("/p/alpha/todo", {"id": "U1", "note": "n2", "done": "1"})
+        revs.append(self.live("/live/p/alpha")["todo:U1"]["rev"])
+        self.tool("report_state", {"todos": [{"id": "U1", "markdown": "rewritten"}]})  # answered: text stays
+        self.assertEqual(self.live("/live/p/alpha")["todo:U1"]["rev"], revs[-1])
+        self.assertEqual(len(set(revs)), 4)
+
+    def test_live_index_and_messages(self) -> None:
+        rows = self.live("/live/projects")
+        self.assertEqual(list(rows), ["project:alpha", "project:beta"])
+        self.assertTrue(rows["project:alpha"]["html"].startswith("<tr "))
+        self.tool("report_state", {"activity": "now busy"})
+        changed = self.live("/live/projects")
+        self.assertNotEqual(changed["project:alpha"]["rev"], rows["project:alpha"]["rev"])
+        self.assertEqual(changed["project:beta"]["rev"], rows["project:beta"]["rev"])
+        self.assertIn("now busy", changed["project:alpha"]["html"])
+        self.assertEqual(self.live("/live/messages"), {})
+        self.tool("send_message", {"to": "beta", "subject": "Hi", "body": "<b>x</b>"})
+        before = self.live("/live/messages")
+        self.assertEqual(len(before), 1)
+        (key, message), = before.items()
+        self.assertTrue(key.startswith("message:"))
+        self.assertNotIn("<b>x", message["html"])
+        self.tool("read_messages", project="beta")  # marked read: the rev changes
+        self.assertNotEqual(self.live("/live/messages")[key]["rev"], message["rev"])
+
+    def test_json_save_returns_version_and_the_rev_a_poll_shows(self) -> None:
+        status, body = self.save_json("/p/alpha/answer", {"id": "Q1", "answer": "  first  "})
+        self.assertEqual((status, body["ok"], body["version"]), (200, True, 1))
+        self.assertEqual(body["rev"], self.live("/live/p/alpha")["question:Q1"]["rev"])
+        status, body = self.save_json("/p/alpha/answer", {"id": "Q1", "answer": "first"})  # same text
+        self.assertEqual((status, body["version"]), (200, 1))
+        status, body = self.save_json("/p/alpha/answer", {"id": "Q1", "answer": "second"})
+        self.assertEqual((status, body["version"]), (200, 2))
+        self.assertEqual(body["rev"], self.live("/live/p/alpha")["question:Q1"]["rev"])
+        status, headers, _ = self.post_form("/p/alpha/answer", {"id": "Q1", "answer": "third"},
+                                            {"Accept": "text/html"})  # no JSON asked: the redirect as before
+        self.assertEqual((status, headers["location"]), (303, "/p/alpha"))
+        self.assertEqual(self.save_json("/p/alpha/answer", {"id": "Q99", "answer": "x"})[0], 400)
+        self.assertEqual(agent_exchange_server.ui._text_parts.cache_info().maxsize, 128)
+
+    def test_empty_answer_withdraws_the_entry(self) -> None:
+        self.save_json("/p/alpha/answer", {"id": "Q1", "answer": "yes"})
+        self.save_json("/p/alpha/todo", {"id": "U1", "done": "1", "note": ""})
+        self.assertEqual({a["id"] for a in self.tool("fetch_answers")[0]}, {"Q1", "U1"})  # ready at once
+        status, body = self.save_json("/p/alpha/answer", {"id": "Q1", "answer": "  \n "})
+        self.assertEqual((status, body["version"]), (200, 2))
+        status, body = self.save_json("/p/alpha/todo", {"id": "U1", "note": " "})  # unchecked, empty note
+        self.assertEqual((status, body["version"]), (200, 2))
+        self.assertEqual(self.tool("fetch_answers")[0], [])
+        entries = self.live("/live/p/alpha")
+        for key in ("question:Q1", "todo:U1"):
+            self.assertNotIn("waiting for the project", entries[key]["html"])
+        confirmed, _ = self.tool("confirm_answers", {"items": [{"id": "Q1", "version": 1}]})
+        self.assertEqual(confirmed["changed"], ["Q1"])  # the fetched version is stale: the entry stays
 
     def test_answered_entry_shows_waiting_and_new_version(self) -> None:
         self.answer_in_ui("Q1", "first")
@@ -412,7 +602,25 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn(str(data), err)
                 self.assertIn("move or delete", err)
+                self.assertIn("earlier version", err)
+                self.assertNotIn("newer version", err)
                 self.assertEqual(out, "")
+
+    def test_newer_schema_database_stops_start_and_commands(self) -> None:
+        data = self.root / "newdata"
+        path = make_old_database(data)
+        with contextlib.closing(sqlite3.connect(str(path))) as conn:
+            conn.execute("PRAGMA user_version=3")
+        before = path.read_bytes()
+        with mock.patch.object(agent_exchange_store, "git_worktree_of", return_value=None):
+            for argv in (["--list-projects"], ["--remove-project", "x"], []):
+                code, out, err = self.run_main(*argv, "--data-dir", str(data))
+                self.assertEqual(code, 1)
+                self.assertIn(str(data), err)
+                self.assertIn("made by a newer version of agent-exchange; update the package", err)
+                self.assertNotIn("earlier version", err)
+                self.assertEqual(out, "")
+        self.assertEqual(path.read_bytes(), before)
 
     def test_start_prints_the_web_address_and_no_login_link(self) -> None:
         store = AgentExchangeStore(self.root / "data")

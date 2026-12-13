@@ -19,8 +19,9 @@ the Host and Origin checks.
   `python .act-local/packages/agent-exchange/post-template/scripts/agent_exchange_server.py` (add `--port <port>` when the port is
   not `8770`). The data folder is `.act-agent-exchange` in the home folder, outside every project; `--data-dir <path>` or the
   environment variable `ACT_AGENT_EXCHANGE_HOME` names another place, never one inside a git work tree. The terminal prints
-  the address of the web page, `http://127.0.0.1:<port>/`. A data folder made by an earlier, token-based version stops the
-  start with a message naming the folder; the owner moves or deletes it (nothing is migrated).
+  the address of the web page, `http://127.0.0.1:<port>/`. A data folder made by another version stops the start with a
+  message naming the folder, and nothing is migrated: one made by the earlier, token-based version the owner moves or
+  deletes; one made by a newer package means this package is out of date — update it instead of deleting the folder.
 - Check: the owner confirms that the terminal shows the server listening and the address opens the page.
 
 ## 3. The MCP entry
@@ -30,7 +31,8 @@ the Host and Origin checks.
   digits, `.`, `_`, `-`; at most 64 characters, starting with a letter or digit); the project registers itself under it on
   its first request. Take the project folder's name in lower case unless the owner names another; before writing,
   the owner checks on the web page or with `--list-projects` that no other project uses the id yet: two projects with
-  one id share one record and overwrite each other's entries:
+  one id share one record and overwrite each other's entries. At most 100 projects register themselves; a request
+  beyond that gets 403 with a message. The entry:
 
 ```json
 {"mcpServers": {"agent-exchange": {"type": "http", "url": "http://127.0.0.1:<port>/mcp/<project-id>"}}}
@@ -44,7 +46,10 @@ the Host and Origin checks.
 ## 4. First round
 
 - Assistant: runs the skill `agent-exchange-sync` once and reports what the server now holds.
-- Owner: opens the web page and sees the project with its open entries.
+- Owner: opens the web page and sees the project with its open entries; the page updates itself every few seconds
+  and saves each input shortly after typing (no Save click needed; Save buttons only without JavaScript). Question and
+  todo text show as formatted Markdown with id and date as badges, one free-text field per question; a confirmed entry
+  disappears from the page.
 - Check: counts on the page match the inbox of the project.
 
 ## Way back

@@ -66,10 +66,44 @@ class ProjectTests(StoreTestCase):
             AgentExchangeStore(old)
         self.assertIn(str(old), str(caught.exception))
         self.assertIn("move or delete", str(caught.exception))
+        self.assertIn("earlier version", str(caught.exception))
         self.assertEqual(path.read_bytes(), before)  # no migration, no silent change
         self.assertEqual(user_version(old), 0)
         with contextlib.closing(sqlite3.connect(str(path))) as conn:
             self.assertEqual([r[1] for r in conn.execute("PRAGMA table_info(projects)")][2], "token_hash")
+
+    def test_newer_schema_database_is_refused_and_left_alone(self) -> None:
+        newer = Path(self._tmp.name) / "newer"
+        AgentExchangeStore(newer).register_project("kept")
+        path = newer / "agent-exchange.db"
+        with contextlib.closing(sqlite3.connect(str(path))) as conn:
+            conn.execute("PRAGMA user_version=3")
+        before = path.read_bytes()
+        with self.assertRaises(StoreError) as caught:
+            AgentExchangeStore(newer)
+        self.assertIn("made by a newer version of agent-exchange; update the package", str(caught.exception))
+        self.assertIn(str(newer), str(caught.exception))
+        self.assertNotIn("earlier version", str(caught.exception))
+        self.assertEqual((path.read_bytes(), user_version(newer)), (before, 3))
+        with contextlib.closing(sqlite3.connect(str(path))) as conn:  # version 1 counts as earlier
+            conn.execute("PRAGMA user_version=1")
+        with self.assertRaises(StoreError) as caught:
+            AgentExchangeStore(newer)
+        self.assertIn("earlier version", str(caught.exception))
+
+    def test_project_limit_refuses_the_next_project_and_registers_nothing(self) -> None:
+        self.assertEqual(agent_exchange_store.MAX_PROJECTS, 100)
+        with mock.patch.object(agent_exchange_store, "MAX_PROJECTS", 3):
+            self.store.register_project("gamma")  # the third
+            with self.assertRaises(agent_exchange_store.ProjectLimitError) as caught:
+                self.store.register_project("delta")
+            self.assertEqual(str(caught.exception), "project limit reached (3 projects); remove one with "
+                                                    "--remove-project <id>")
+            self.assertEqual([p["id"] for p in self.store.list_projects()], ["alpha", "beta", "gamma"])
+            self.store.register_project("alpha")  # a known project is only marked seen
+            self.store.remove_project("beta")
+            self.store.register_project("delta")
+        self.assertEqual(len(self.store.list_projects()), 3)
 
     def test_remove_project_drops_entries_and_messages(self) -> None:
         self.store.report_state("alpha", questions=[{"id": "Q1", "markdown": "x"}])
@@ -131,7 +165,9 @@ class EntryTests(StoreTestCase):
     def test_answer_fetch_confirm_removes_question(self) -> None:
         self.store.report_state("alpha", [{"id": "Q1", "markdown": "one"}])
         self.assertEqual(self.store.fetch_answers("alpha"), [])
-        self.store.save_answer("alpha", "Q1", "  yes  ")
+        saved = self.store.save_answer("alpha", "Q1", "  yes  ")
+        assert saved is not None
+        self.assertEqual((saved["changed"], saved["version"], saved["entry"]["answer"]), (True, 1, "yes"))
         first = self.store.fetch_answers("alpha")
         self.assertEqual([(a["id"], a["kind"], a["answer"], a["version"]) for a in first], [("Q1", "question", "yes", 1)])
         self.assertEqual(self.store.fetch_answers("alpha"), first)  # repeats until confirmed
@@ -140,15 +176,43 @@ class EntryTests(StoreTestCase):
         view = self.store.project_view("alpha")
         assert view is not None
         self.assertEqual(view["questions"], [])
+        self.assertIsNone(self.store.save_answer("alpha", "Q1", "late"))  # confirmed and removed: not found
+        self.assertIsNone(self.store.save_todo("alpha", "Q1", True, ""))  # wrong kind: not found
 
     def test_changed_answer_raises_version_and_is_not_confirmed(self) -> None:
         self.store.report_state("alpha", [{"id": "Q1", "markdown": "one"}])
         self.store.save_answer("alpha", "Q1", "yes")
-        self.assertFalse(self.store.save_answer("alpha", "Q1", "yes"))  # same text: no new version
-        self.assertTrue(self.store.save_answer("alpha", "Q1", "no"))
+        same = self.store.save_answer("alpha", "Q1", "yes")  # same text: no new version
+        assert same is not None
+        self.assertEqual((same["changed"], same["version"]), (False, 1))
+        newer = self.store.save_answer("alpha", "Q1", "no")
+        assert newer is not None
+        self.assertEqual((newer["changed"], newer["version"]), (True, 2))
         result = self.store.confirm_answers("alpha", [{"id": "Q1", "version": 1}, {"id": "Q9", "version": 1}])
         self.assertEqual((result["confirmed"], result["changed"], result["unknown"]), ([], ["Q1"], ["Q9"]))
         self.assertEqual(self.store.fetch_answers("alpha")[0]["version"], 2)
+
+    def test_empty_answer_or_unchecked_empty_todo_withdraws_the_entry(self) -> None:
+        self.store.report_state("alpha", [{"id": "Q1", "markdown": "one"}], [{"id": "U1", "markdown": "t"}])
+        self.store.save_answer("alpha", "Q1", "yes")
+        self.store.save_todo("alpha", "U1", True, "")
+        self.assertEqual([a["id"] for a in self.store.fetch_answers("alpha")], ["Q1", "U1"])  # ready at once
+        for saved in (self.store.save_answer("alpha", "Q1", " \n "), self.store.save_todo("alpha", "U1", False, "  ")):
+            assert saved is not None
+            self.assertEqual((saved["changed"], saved["version"], saved["entry"]["answered_at"]), (True, 2, None))
+        self.assertEqual(self.store.fetch_answers("alpha"), [])
+        view = self.store.project_view("alpha")
+        assert view is not None
+        self.assertEqual([(e["id"], e["version"], e["answered_at"]) for e in view["questions"] + view["todos"]],
+                         [("Q1", 2, None), ("U1", 2, None)])
+        self.assertEqual(self.store.confirm_answers("alpha", [{"id": "Q1", "version": 1}])["changed"], ["Q1"])
+        still = self.store.save_answer("alpha", "Q1", "")  # still empty: no new version
+        assert still is not None
+        self.assertEqual((still["changed"], still["version"]), (False, 2))
+        entry = self.store.get_entry("alpha", "Q1")
+        assert entry is not None
+        self.assertEqual(entry["version"], 2)
+        self.assertIsNone(self.store.get_entry("alpha", "nope"))
 
     def test_todo_done_is_deleted_note_only_stays_open(self) -> None:
         self.store.report_state("alpha", None, [{"id": "U1", "markdown": "a"}, {"id": "U2", "markdown": "b"}])

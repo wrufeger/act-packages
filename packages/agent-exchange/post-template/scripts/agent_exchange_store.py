@@ -23,6 +23,7 @@ MAX_BODY = 20_000
 MAX_ACTIVITY = 1000
 MAX_KEPT_MESSAGES = 10_000
 LATEST_MESSAGES = 200
+MAX_PROJECTS = 100
 KINDS = ("question", "todo")
 SCHEMA_VERSION = 2
 
@@ -63,6 +64,10 @@ CREATE INDEX IF NOT EXISTS messages_to ON messages (to_project, id);
 
 class StoreError(Exception):
     """A refused call; the text is safe to show to the caller."""
+
+
+class ProjectLimitError(StoreError):
+    """The store already holds the most projects it registers."""
 
 
 def now() -> str:
@@ -148,6 +153,10 @@ class AgentExchangeStore:
         tables = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
                               ).fetchone()[0]
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if tables and version > SCHEMA_VERSION:
+            raise StoreError(f"the data folder {self.data_dir} holds a database of schema version {version}, made by a "
+                             f"newer version of agent-exchange; update the package (this program needs "
+                             f"{SCHEMA_VERSION}); nothing was changed")
         if tables and version != SCHEMA_VERSION:
             raise StoreError(f"the data folder {self.data_dir} holds a database of schema version {version}, this "
                              f"program needs {SCHEMA_VERSION} (an earlier version kept project tokens there): move or "
@@ -173,8 +182,12 @@ class AgentExchangeStore:
         check_project_id(project_id)
         stamp = now()
         with self._tx() as conn:
-            conn.execute("INSERT OR IGNORE INTO projects (id, name, created) VALUES (?,?,?)",
-                         (project_id, project_id, stamp))
+            if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+                if conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] >= MAX_PROJECTS:
+                    raise ProjectLimitError(f"project limit reached ({MAX_PROJECTS} projects); remove one with "
+                                            "--remove-project <id>")
+                conn.execute("INSERT INTO projects (id, name, created) VALUES (?,?,?)",
+                             (project_id, project_id, stamp))
             conn.execute("UPDATE projects SET last_seen=? WHERE id=?", (stamp, project_id))
 
     def remove_project(self, project_id: str) -> bool:
@@ -342,26 +355,38 @@ class AgentExchangeStore:
         return {**dict(project), "questions": [e for e in entries if e["kind"] == "question"],
                 "todos": [e for e in entries if e["kind"] == "todo"]}
 
-    def save_answer(self, project_id: str, entry_id: str, answer: str) -> bool:
-        """The human's answer to a question. A changed answer of an unconfirmed entry raises its version."""
+    def get_entry(self, project_id: str, entry_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM entries WHERE project=? AND id=?", (project_id, entry_id)).fetchone()
+        return dict(row) if row else None
+
+    def save_answer(self, project_id: str, entry_id: str, answer: str) -> Optional[Dict[str, Any]]:
+        """The human's answer to a question. A changed answer of an unconfirmed entry raises its version; an answer
+        that is empty after strip makes the question unanswered again (it is no longer fetched).
+
+        Returns `{"changed", "version", "entry"}` read in the same transaction as the save (`entry` is the row after
+        it), or None when there is no such question."""
         _text(answer, "answer", MAX_MARKDOWN)
         return self._human_save(project_id, entry_id, "question", answer.strip(), False)
 
-    def save_todo(self, project_id: str, entry_id: str, done: bool, note: str) -> bool:
+    def save_todo(self, project_id: str, entry_id: str, done: bool, note: str) -> Optional[Dict[str, Any]]:
+        """Like `save_answer` for a todo: the result has the same shape, or is None when there is no such todo."""
         _text(note, "note", MAX_MARKDOWN)
         return self._human_save(project_id, entry_id, "todo", "", bool(done), note.strip())
 
     def _human_save(self, project_id: str, entry_id: str, kind: str, answer: str, done: bool,
-                    note: str = "") -> bool:
+                    note: str = "") -> Optional[Dict[str, Any]]:
         with self._tx() as conn:
             row = conn.execute("SELECT * FROM entries WHERE project=? AND id=? AND kind=?",
                                (project_id, entry_id, kind)).fetchone()
             if row is None:
-                raise StoreError("no such entry")
-            if (row["answer"], bool(row["done"]), row["note"]) == (answer, done, note):
-                return False
-            answered = bool(answer) if kind == "question" else (done or bool(note))
-            conn.execute("UPDATE entries SET answer=?, done=?, note=?, version=version+1, answered_at=? "
-                         "WHERE project=? AND id=?",
-                         (answer, int(done), note, now() if answered else None, project_id, entry_id))
-        return True
+                return None
+            changed = (row["answer"], bool(row["done"]), row["note"]) != (answer, done, note)
+            if changed:
+                answered = bool(answer) if kind == "question" else (done or bool(note))
+                conn.execute("UPDATE entries SET answer=?, done=?, note=?, version=version+1, answered_at=? "
+                             "WHERE project=? AND id=?",
+                             (answer, int(done), note, now() if answered else None, project_id, entry_id))
+                row = conn.execute("SELECT * FROM entries WHERE project=? AND id=?",
+                                   (project_id, entry_id)).fetchone()
+            return {"changed": changed, "version": row["version"], "entry": dict(row)}
