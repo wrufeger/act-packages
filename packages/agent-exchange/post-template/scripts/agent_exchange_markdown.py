@@ -19,7 +19,13 @@ MAX_EMPHASIS_DEPTH = 4
 MAX_LINK_NEST = 2
 
 _KEY_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*:[ \t]*(.*)$")
-_ANSWER_LABEL = re.compile(r"^ {0,3}\*\*(?:Answer|Antwort)\b[^*\n]*:\*\*(.*)$")
+# The line that opens the answer area, in two shapes. Bold: `**Answer:**` or `**Antwort:**`, a bracketed note may sit
+# before the colon (`**Antwort (A/B):**`), and a list marker may precede it (`- `, `1. `). Plain: `Answer:` or
+# `Antwort:` (same optional note) only at the very start of the line, since after a list marker such a line is just
+# an item that happens to begin with the word. Up to three spaces of indent in both shapes.
+_ANSWER_LABEL = re.compile(
+    r"^ {0,3}(?:(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?\*\*(?:Answer|Antwort)\b[^*\n]*:\*\*"
+    r"|(?:Answer|Antwort)\b(?:[ \t]*\([^)\n]*\))?:)(.*)$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _HR = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
@@ -36,6 +42,16 @@ def esc(value: str) -> str:
 
 def _lines(text: str) -> List[str]:
     return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def text_lines(text: str) -> List[str]:
+    """The lines of a text with CRLF and CR read as one line break."""
+    return _lines(text)
+
+
+def untab(line: str) -> str:
+    """Leading tabs become four spaces each (the rest of the line is kept)."""
+    return _untab(line)
 
 
 def _untab(line: str) -> str:
@@ -103,20 +119,46 @@ def _fence_closes(line: str, char: str, size: int) -> bool:
         and len(line) - len(line.lstrip(" ")) <= 3
 
 
-def cut_answer_label(text: str) -> str:
-    """Cut the text from the last answer label (`**Answer:**`, `**Antwort:**`) outside a fenced code block."""
-    lines = _lines(text)
+def scan_fences_and_label(lines: List[str]) -> Tuple[List[bool], Optional[int]]:
+    """For each line whether it lies in or on a fenced code block, plus the index of the last answer label outside one.
+
+    `cut_answer_label` (what is shown) and the option detection both call this, so they end the question at the same line.
+    """
+    fenced = [False] * len(lines)
     fence: Optional[Tuple[str, int]] = None
     cut: Optional[int] = None
     for index, line in enumerate(lines):
         if fence is not None:
+            fenced[index] = True
             if _fence_closes(line, fence[0], fence[1]):
                 fence = None
             continue
         fence = _fence_open(line)
-        if fence is None and _ANSWER_LABEL.match(line):
+        if fence is not None:
+            fenced[index] = True
+        elif _ANSWER_LABEL.match(line):
             cut = index
+    return fenced, cut
+
+
+def cut_answer_label(text: str) -> str:
+    """Cut the text from the last answer label (`**Answer:**`, `**Antwort:**`) outside a fenced code block."""
+    lines = _lines(text)
+    cut = scan_fences_and_label(lines)[1]
     return text if cut is None else "\n".join(lines[:cut])
+
+
+def line_kind(line: str) -> str:
+    """What a non-blank line is on its own: 'heading', 'rule', 'table', 'quote', 'item' or 'text'."""
+    if _HEADING.match(line):
+        return "heading"
+    if _HR.match(line):
+        return "rule"
+    if _TABLE.match(line):
+        return "table"
+    if _QUOTE.match(line):
+        return "quote"
+    return "item" if _ITEM.match(line) else "text"
 
 
 def entry_parts(markdown: str, reported_id: str) -> Tuple[str, Optional[str], str]:

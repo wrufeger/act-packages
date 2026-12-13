@@ -17,7 +17,7 @@ questions and todos, fetch the owner's answers and send messages to each other; 
 sees the open questions and todos of every registered project, answers them and reads the messages between projects.
 The page updates itself every few seconds (new entries appear, confirmed ones go), saves each input shortly after typing
 (no Save click needed; Save buttons only without JavaScript), shows the question and todo text as formatted Markdown with
-id and date as badges and without the front matter, and offers one free-text field per question. Everything stays on
+id and date as badges and without the front matter, and offers one free-text field per question; lettered options in a question text appear as radio buttons or checkboxes. Everything stays on
 this machine: the data lives in a folder of its own outside every project, and the assistant never starts the server.
 Each project has its own MCP address, `http://127.0.0.1:<port>/mcp/<project-id>`, and registers itself on its first
 request. There is no authentication: any program of any user on this computer can read and write the stored
@@ -34,7 +34,8 @@ credential and no project data.
   `post-template/scripts/agent_exchange_server.py` (the HTTP server with the MCP endpoint and the web page; also the
   commands to list and remove a project), `post-template/scripts/agent_exchange_markdown.py` (front matter, Markdown of
   the questions and todos to safe HTML) and `post-template/scripts/agent_exchange_ui.py` (the pages, styles and the small
-  script of the web page).
+  script of the web page) and `post-template/scripts/agent_exchange_options.py` (finds lettered options in a question and
+  builds the answer text from the choice).
 - Setup: `install.md` (the owner starts the server; the main session adds the `.mcp.json` entry after the owner's yes).
 
 ## settings

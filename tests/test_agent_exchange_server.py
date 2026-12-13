@@ -540,6 +540,185 @@ class UiTests(ServerTestCase):
         self.assertEqual(self.request("GET", "/nothing")[0], 404)
 
 
+QUESTION = ("---\nid: Q5\n---\n# Choose\n\n1. **Topic** (mehrere möglich)\n   - a) one (Empfehlung)\n   - b) two\n"
+            "   - c) three (E)\n2. **Way?**\n   - a) left\n   - b) right\n\n**Antwort:**\n")
+
+
+class OptionsUiTests(ServerTestCase):
+    """Lettered options of a question as radio buttons and checkboxes, and the answer text built from them."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tool("report_state", {"questions": [{"id": "Q5", "markdown": QUESTION},
+                                                 {"id": "Q6", "markdown": "Plain question"}],
+                                   "todos": [{"id": "U5", "markdown": "1. **Topic**\n   - a) one\n   - b) two"}]})
+        agent_exchange_server.ui._detect.cache_clear()
+        self.addCleanup(agent_exchange_server.ui._detect.cache_clear)
+        self.fingerprint = agent_exchange_server.options.detect(QUESTION).fingerprint
+
+    def post_pairs(self, pairs: list, accept_json: bool = False, entry: str = "Q5") -> Tuple[int, Dict[str, str], bytes]:
+        from urllib.parse import urlencode
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}"}
+        if accept_json:
+            headers["Accept"] = "application/json"
+        body = urlencode([("id", entry), ("options", self.fingerprint)] + pairs).encode()
+        return self.request("POST", "/p/alpha/answer", body, headers)
+
+    def answer(self) -> str:
+        return self.store.get_entry("alpha", "Q5")["answer"]  # type: ignore[index]
+
+    def page(self) -> str:
+        return self.request("GET", "/p/alpha")[2].decode()
+
+    def entry_html(self, key: str = "question:Q5") -> str:
+        return self.live("/live/p/alpha")[key]["html"]
+
+    def test_post_composes_the_answer_as_json_and_as_redirect(self) -> None:
+        pairs = [("pick-0", "a"), ("pick-0", "c"), ("pick-1", "b"), ("answer", "  because  ")]
+        status, _, raw = self.post_pairs(pairs, accept_json=True)
+        body = json.loads(raw)
+        self.assertEqual((status, body["ok"], body["version"]), (200, True, 1))
+        self.assertEqual(self.answer(), "1 a, c\n2b\n\nbecause")
+        self.assertEqual(body["rev"], self.live("/live/p/alpha")["question:Q5"]["rev"])
+        self.assertEqual(self.tool("fetch_answers")[0][0]["answer"], "1 a, c\n2b\n\nbecause")
+        status, headers, _ = self.post_pairs([("pick-1", "a")])  # no JSON asked: the redirect as before
+        self.assertEqual((status, headers["location"]), (303, "/p/alpha"))
+        self.assertEqual(self.answer(), "2a")
+        status, _, raw = self.post_pairs([("answer", "only text")], accept_json=True)  # no pick: just the text
+        self.assertEqual((status, self.answer()), (200, "only text"))
+        status, _, raw = self.post_pairs([], accept_json=True)  # nothing: the question is unanswered again
+        self.assertEqual((status, self.answer(), self.tool("fetch_answers")[0]), (200, "", []))
+
+    def test_changed_question_is_a_409_and_saves_nothing(self) -> None:
+        self.tool("report_state", {"questions": [{"id": "Q5", "markdown": QUESTION.replace("c) three (E)", "d) three")}]})
+        status, _, raw = self.post_pairs([("pick-0", "a")], accept_json=True)
+        self.assertEqual((status, json.loads(raw)), (409, {"ok": False, "error": "the question changed; reload the page"}))
+        status, headers, raw = self.post_pairs([("pick-0", "a")])
+        self.assertEqual((status, headers["content-type"].split(";")[0]), (409, "text/plain"))
+        self.assertEqual((self.answer(), self.tool("fetch_answers")[0]), ("", []))
+        status, _, raw = self.post_pairs([("pick-0", "a")], accept_json=True, entry="Q6")  # no options in that text
+        self.assertEqual(status, 409)
+        self.assertEqual(self.post_pairs([("pick-0", "a")], entry="Q99")[0], 400)  # no such entry, as always
+        self.assertEqual(self.post_pairs([("pick-0", "a")], entry="U5")[0], 400)  # a todo has no options
+
+    def test_unknown_letter_group_and_two_radio_values_are_a_400(self) -> None:
+        for pairs in ([("pick-0", "z")], [("pick-1", "c")], [("pick-1", "a"), ("pick-1", "b")], [("pick-2", "a")],
+                      [("pick-x", "a")], [("pick-0", "")], [("pick--1", "a")]):
+            status, _, raw = self.post_pairs(pairs, accept_json=True)
+            self.assertEqual((pairs, status, json.loads(raw)["ok"]), (pairs, 400, False))
+        self.assertEqual(self.post_pairs([("pick-1", "a"), ("pick-1", "b")])[0], 400)
+        self.assertEqual((self.answer(), self.tool("fetch_answers")[0]), ("", []))
+        self.assertEqual(self.post_pairs([("pick-0", "a"), ("pick-0", "a")])[0], 303)  # twice the same: once
+
+    def test_a_post_with_options_and_a_foreign_origin_is_refused(self) -> None:
+        from urllib.parse import urlencode
+        body = urlencode([("id", "Q5"), ("options", self.fingerprint), ("pick-0", "a")]).encode()
+        for origin in ("http://evil.example", "null"):
+            headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": origin}
+            self.assertEqual(self.request("POST", "/p/alpha/answer", body, headers)[0], 403, origin)
+            status, _, raw = self.request("POST", "/p/alpha/answer", body, {**headers, "Accept": "application/json"})
+            self.assertTrue(raw.startswith(b"forbidden"), origin)  # the guard answers before any JSON is made
+        self.assertEqual((self.answer(), self.tool("fetch_answers")[0]), ("", []))
+
+    def test_a_group_without_label_is_titled_options_with_its_key_when_it_has_one(self) -> None:
+        self.tool("report_state", {"questions": [{"id": "Q9", "markdown": "# T\n\n- **L1:** a) x · b) y"},
+                                                 {"id": "Q10", "markdown": "# T\n\n- a) x\n- b) y"}]})
+        self.assertIn("<legend>Options L1</legend>", self.entry_html("question:Q9"))
+        self.assertIn("<legend>Options</legend>", self.entry_html("question:Q10"))
+
+    def test_a_form_without_options_behaves_as_before(self) -> None:
+        status, body = self.save_json("/p/alpha/answer", {"id": "Q5", "answer": "1a\n2b raw"})
+        self.assertEqual((status, body["ok"], self.answer()), (200, True, "1a\n2b raw"))
+        status, body = self.save_json("/p/alpha/answer", {"id": "Q5", "answer": "x" * 60000})
+        self.assertEqual((status, body["ok"]), (400, False))  # the limit of the store, as today
+        status, _, raw = self.post_pairs([("pick-0", "a"), ("answer", "x" * 60000)], accept_json=True)
+        self.assertEqual((status, json.loads(raw)["ok"]), (400, False))  # the same limit with options
+
+    def test_page_shows_groups_with_recommendations_and_no_preselection(self) -> None:
+        html = self.entry_html()
+        self.assertEqual(html.count("<fieldset>"), 2)
+        self.assertEqual(re.findall(r'<input type="(\w+)" name="(pick-\d)" value="(\w)"', html),
+                         [("checkbox", "pick-0", "a"), ("checkbox", "pick-0", "b"), ("checkbox", "pick-0", "c"),
+                          ("radio", "pick-1", "a"), ("radio", "pick-1", "b")])  # multiple choice only for group 1
+        self.assertNotIn(" checked", html)
+        self.assertEqual(html.count('<span class="badge">Recommended</span>'), 2)
+        self.assertEqual(html.count("data-recommended"), 2)
+        self.assertEqual(html.count("Apply recommendations"), 1)
+        self.assertEqual(html.count('data-action="clear"'), 2)
+        self.assertIn(f'<input type="hidden" name="options" value="{self.fingerprint}">', html)
+        self.assertIn('<textarea name="answer" aria-label="Note (optional)"></textarea>', html)
+        self.assertIn("<legend><strong>Way?</strong></legend>", html)
+        self.assertIn("<h3>Choose</h3>", html)  # the text outside the groups is rendered as before
+        self.assertNotIn("Antwort", html)
+        self.assertEqual(re.findall(r"<form[^>]*>", html), ['<form method="post" action="/p/alpha/answer">'])
+
+    def test_page_preselects_what_the_answer_holds(self) -> None:
+        self.post_pairs([("pick-0", "a"), ("pick-0", "c"), ("pick-1", "b"), ("answer", "because <b>")])
+        html = self.entry_html()
+        checked = re.findall(r'name="(pick-\d)" value="(\w)"( checked)?', html)
+        self.assertEqual([(n, v) for n, v, c in checked if c], [("pick-0", "a"), ("pick-0", "c"), ("pick-1", "b")])
+        self.assertIn('aria-label="Note (optional)">because &lt;b&gt;</textarea>', html)
+        self.assertIn("waiting for the project (version 1)", html)
+        # an answer that is no selection stays one free text, nothing is preselected
+        self.save_json("/p/alpha/answer", {"id": "Q5", "answer": "1a\nsomething else"})
+        html = self.entry_html()
+        self.assertNotIn(" checked", html)
+        self.assertIn('aria-label="Note (optional)">1a\nsomething else</textarea>', html)
+
+    def test_rev_follows_the_selection(self) -> None:
+        revs = [self.live("/live/p/alpha")["question:Q5"]["rev"]]
+        for pairs in ([("pick-1", "a")], [("pick-1", "b")], [("pick-1", "b"), ("answer", "t")], []):
+            self.post_pairs(pairs)
+            revs.append(self.live("/live/p/alpha")["question:Q5"]["rev"])
+        self.assertEqual(len(set(revs[:4])), 4)
+
+    def test_no_recommendation_no_badge_and_no_button(self) -> None:
+        plain = "# T\n\n1. **Topic**\n   - a) one\n   - b) two\n"
+        self.tool("report_state", {"questions": [{"id": "Q7", "markdown": plain}]})
+        html = self.entry_html("question:Q7")
+        self.assertEqual(html.count("<fieldset>"), 1)
+        for absent in ("Recommended", "Apply recommendations", "data-recommended"):
+            self.assertNotIn(absent, html)
+        self.assertIn('data-action="clear"', html)
+
+    def test_question_without_options_and_todos_keep_the_old_form(self) -> None:
+        for key, label in (("question:Q6", 'aria-label="Answer"'), ("todo:U5", 'aria-label="Note"')):
+            html = self.entry_html(key)
+            self.assertIn(label, html)
+            for absent in ("<fieldset", 'name="options"', "Note (optional)", 'name="pick-'):
+                self.assertNotIn(absent, html)
+        self.assertEqual(self.post_form("/p/alpha/todo", {"id": "U5", "done": "1"})[0], 303)
+
+    def test_labels_are_escaped(self) -> None:
+        evil = "1. **<script>x()</script>** a) <img src=x onerror=y> · b) [l](http://evil.example)"
+        self.tool("report_state", {"questions": [{"id": "Q8", "markdown": "# T\n\n" + evil}]})
+        html = self.entry_html("question:Q8")
+        self.assertEqual(html.count("<fieldset>"), 1)
+        for raw in ("<script>", "<img", "<a "):
+            self.assertNotIn(raw, html)
+        self.assertIn("&lt;img src=x onerror=y&gt;", html)
+
+    def test_detection_error_falls_back_to_the_plain_form(self) -> None:
+        with mock.patch.object(agent_exchange_server.options, "detect", side_effect=RuntimeError("boom")), \
+                self.assertLogs("agent_exchange", "WARNING"):
+            agent_exchange_server.ui._detect.cache_clear()
+            status, _, raw = self.request("GET", "/p/alpha")
+            self.assertEqual(status, 200)
+            html = self.entry_html()
+            self.assertIn('aria-label="Answer"', html)
+            self.assertNotIn("<fieldset", html)
+            self.assertIn("Topic", html)  # the question text is still shown
+            status, _, raw = self.post_pairs([("pick-0", "a")], accept_json=True)  # a stale form: no 500
+            self.assertEqual((status, json.loads(raw)["ok"]), (409, False))
+        agent_exchange_server.ui._detect.cache_clear()
+
+    def test_app_js_saves_selections_and_handles_the_buttons(self) -> None:
+        js = self.request("GET", "/app.js")[2].decode()
+        for text in ("'radio'", "data-action", "'clear'", "'recommend'", "input[data-recommended]",
+                     "input[name^=\"pick-\"]:checked", "'Accept': 'application/json'"):
+            self.assertIn(text.replace('\\"', '"'), js)
+
+
 def make_old_database(data_dir: Path) -> Path:
     """A database as the token version made it: user_version 0 and a token_hash column."""
     data_dir.mkdir(parents=True)

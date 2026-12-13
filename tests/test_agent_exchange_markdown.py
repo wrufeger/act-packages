@@ -63,6 +63,21 @@ class AnswerLabelTests(unittest.TestCase):
         text = "Q\n~~~\n**Answer:**\n~~~\n**Answer:**\ngone"
         self.assertEqual(md.cut_answer_label(text), "Q\n~~~\n**Answer:**\n~~~")
 
+    def test_label_forms_with_note_list_item_and_without_bold(self) -> None:
+        for label in ("**Antwort (A/B):** x", "- **Antwort:**", "* **Answer:** x", "1. **Antwort:**", "Antwort: x",
+                      "Answer:", "Antwort (A/B): x", "   Answer: x"):
+            self.assertEqual(md.cut_answer_label(f"Q\n{label}\nmore"), "Q", label)
+        for kept in ("    Answer: x", "Answers: x", "an Answer: x", "Answer x", "- **Answer** x", "```\nAnswer:\n```",
+                     "  - Antwort:"):
+            self.assertEqual(md.cut_answer_label(f"Q\n{kept}"), f"Q\n{kept}", kept)
+        self.assertEqual(md.cut_answer_label("Q\nAntwort: a\nmore\n- **Antwort:** b\nlast"), "Q\nAntwort: a\nmore")  # last
+
+    def test_a_label_without_bold_does_not_count_after_a_list_prefix(self) -> None:
+        for kept in ("- Antwort: x", "* Answer: x", "1) Answer: x", "1. Antwort: x", "+ Antwort:"):
+            self.assertEqual(md.cut_answer_label(f"Q\n{kept}\nmore"), f"Q\n{kept}\nmore", kept)
+        for label in ("- **Antwort:**", "1) **Answer:** x"):  # bold keeps working in a list item
+            self.assertEqual(md.cut_answer_label(f"Q\n{label}\nmore"), "Q", label)
+
     def test_other_bold_lines_stay(self) -> None:
         text = "**Answers:** no\n**Answer** without colon\ntext **Answer:** inside"
         self.assertEqual(md.cut_answer_label(text), text)

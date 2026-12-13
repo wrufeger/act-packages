@@ -9,10 +9,14 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import logging
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
-from agent_exchange_markdown import entry_parts, esc
+import agent_exchange_options as options
+from agent_exchange_markdown import entry_parts, esc, inline, render_markdown
+
+LOG = logging.getLogger("agent_exchange")
 
 STYLE = ("body{font-family:sans-serif;max-width:60rem;margin:1rem auto;padding:0 1rem}"
          "pre{background:#f4f4f4;padding:.5rem;white-space:pre-wrap;word-break:break-word}"
@@ -26,6 +30,7 @@ STYLE = ("body{font-family:sans-serif;max-width:60rem;margin:1rem auto;padding:0
          ".status{min-height:1.2em;margin:.2rem 0;color:#555;font-size:.85rem}"
          ".gone-note{background:#fff3cd;padding:.3rem .5rem;margin:.3rem 0}"
          ".banner{background:#b00020;color:#fff;padding:.4rem .8rem;position:sticky;top:0}"
+         "fieldset{margin:.6rem 0}.opt{margin:.15rem 0}.js-only{display:none}.js .js-only{display:inline-block}"
          ".js .save{display:none}[hidden]{display:none!important}")
 
 APP_JS = r"""(function () {
@@ -86,6 +91,7 @@ APP_JS = r"""(function () {
   }
 
   function isAnswered(form) {
+    if (form.querySelector('input[name^="pick-"]:checked')) { return true; }
     var answer = form.querySelector('textarea[name="answer"]');
     if (answer) { return answer.value.trim() !== ''; }
     var done = form.querySelector('input[name="done"]');
@@ -167,19 +173,42 @@ APP_JS = r"""(function () {
 
   document.addEventListener('input', function (event) {
     var target = event.target;
-    if (!target || target.type === 'checkbox') { return; }
+    if (!target || target.type === 'checkbox' || target.type === 'radio') { return; }
     var el = entryOf(target);
     if (el) { schedule(el); }
   });
 
   document.addEventListener('change', function (event) {
     var target = event.target;
-    if (!target || target.type !== 'checkbox') { return; }
+    if (!target || (target.type !== 'checkbox' && target.type !== 'radio')) { return; }
     var el = entryOf(target);
     if (el) {
       touch(el);
       save(el);
     }
+  });
+
+  document.addEventListener('click', function (event) {
+    var button = event.target && event.target.closest ? event.target.closest('button[data-action]') : null;
+    var el = entryOf(button);
+    if (!button || !el) { return; }
+    var action = button.getAttribute('data-action');
+    var boxes = [];
+    if (action === 'clear') {
+      boxes = Array.prototype.slice.call(button.closest('fieldset').querySelectorAll('input'));
+      boxes.forEach(function (box) { box.checked = false; });
+    } else if (action === 'recommend') {
+      Array.prototype.forEach.call(el.querySelectorAll('fieldset'), function (set) {
+        if (!set.querySelector('input[data-recommended]')) { return; }
+        Array.prototype.forEach.call(set.querySelectorAll('input'), function (box) {
+          box.checked = box.hasAttribute('data-recommended');
+        });
+      });
+    } else {
+      return;
+    }
+    touch(el);
+    save(el);
   });
 
   document.addEventListener('focusout', function (event) {
@@ -360,21 +389,73 @@ def _text_parts(markdown: str, entry_id: str) -> Tuple[str, Optional[str], str]:
     return entry_parts(markdown, entry_id)
 
 
+@functools.lru_cache(maxsize=128)
+def _detect(markdown: str, entry_id: str) -> Optional[options.Detection]:
+    """The options of a question text, or None when it has none or the detection failed (then the page shows the
+    question as plain text with one free-text field, as it always did)."""
+    try:
+        found = options.detect(markdown)
+    except Exception as exc:  # noqa: BLE001 - a detection fault must never break the page; it is logged
+        LOG.warning("option detection failed for entry %s: %s", entry_id, type(exc).__name__)
+        return None
+    return found if found.groups else None
+
+
 def entry_rev(entry: Dict[str, Any]) -> str:
+    # the selection a form shows is a function of the question text and the answer, both of which are in here
     return _rev(entry["id"], entry["kind"], entry["markdown"], entry["answer"], bool(entry["done"]), entry["note"],
                 entry["version"], entry["answered_at"] is not None)
+
+
+def _group_html(index: int, group: options.Group, picked: Tuple[str, ...]) -> str:
+    kind = "checkbox" if group.multiple else "radio"
+    legend = inline(group.label) if group.label else esc("Options" + (f" {group.key}" if group.key else ""))
+    rows = []
+    for option in group.options:
+        checked = " checked" if option.letter in picked else ""
+        mark = " data-recommended=\"1\"" if option.recommended else ""
+        badge = ' <span class="badge">Recommended</span>' if option.recommended else ""
+        rows.append(f'<div class="opt"><label><input type="{kind}" name="pick-{index}" value="{esc(option.letter)}"'
+                    f'{checked}{mark}> {inline(option.label)}{badge}</label></div>')
+    return (f'<fieldset><legend>{legend}</legend>{"".join(rows)}'
+            f'<button type="button" class="js-only" data-action="clear">Clear</button></fieldset>')
+
+
+def _options_form(detection: options.Detection, entry: Dict[str, Any]) -> Tuple[str, str]:
+    """(HTML of the question text with its option groups, the value of the free-text field)."""
+    selection = options.read_back(detection.groups, entry["answer"])
+    html: List[str] = []
+    index = 0
+    for part in detection.parts:
+        if isinstance(part, options.TextPart):
+            if part.markdown.strip():
+                html.append(render_markdown(part.markdown))
+        else:
+            html.append(_group_html(index, part.group, selection.picks.get(index, ())))
+            index += 1
+    return "".join(html), selection.free_text
 
 
 def render_entry(project_id: str, entry: Dict[str, Any]) -> str:
     kind, entry_id = entry["kind"], entry["id"]
     shown_id, created, text = _text_parts(entry["markdown"], entry_id)
+    detection = _detect(entry["markdown"], entry_id) if kind == "question" else None
     badges = [f'<span class="badge">{esc(shown_id)}</span>']
     if created:
         badges.append(f'<span class="badge">{esc(created)}</span>')
     if entry["answered_at"] is not None:
         badges.append(f'<span class="badge wait" data-role="state">waiting for the project '
                       f'(version {entry["version"]})</span>')
-    if kind == "question":
+    head = ""
+    if detection is not None:
+        action = "answer"
+        text, free = _options_form(detection, entry)
+        head = f'<input type="hidden" name="options" value="{detection.fingerprint}">'
+        if any(o.recommended for g in detection.groups for o in g.options):
+            head += ('<p><button type="button" class="js-only" data-action="recommend">'
+                     'Apply recommendations</button></p>')
+        fields = f'<textarea name="answer" aria-label="Note (optional)">{esc(free)}</textarea>'
+    elif kind == "question":
         action = "answer"
         fields = f'<textarea name="answer" aria-label="Answer">{esc(entry["answer"])}</textarea>'
     else:
@@ -382,12 +463,14 @@ def render_entry(project_id: str, entry: Dict[str, Any]) -> str:
         checked = " checked" if entry["done"] else ""
         fields = (f'<p><label><input type="checkbox" name="done" value="1"{checked}> done</label></p>'
                   f'<textarea name="note" aria-label="Note">{esc(entry["note"])}</textarea>')
+    text_html = f'<div class="md">{text}</div>'
+    form_open = f'<form method="post" action="/p/{esc(urllib.parse.quote(project_id))}/{action}">'
+    form_rest = (f'<input type="hidden" name="id" value="{esc(entry_id)}">{head}{fields}'
+                 f'<p class="save"><button>Save</button></p></form>')
+    # with option groups the text is part of the form, since the groups sit between its paragraphs
+    body = form_open + text_html + form_rest if detection is not None else text_html + form_open + form_rest
     return (f'<div class="entry" data-key="{esc(kind)}:{esc(entry_id)}" data-rev="{entry_rev(entry)}">'
-            f'<div class="meta">{"".join(badges)}</div><div class="md">{text}</div>'
-            f'<form method="post" action="/p/{esc(urllib.parse.quote(project_id))}/{action}">'
-            f'<input type="hidden" name="id" value="{esc(entry_id)}">{fields}'
-            f'<p class="save"><button>Save</button></p></form>'
-            f'<p class="status" aria-live="polite"></p></div>')
+            f'<div class="meta">{"".join(badges)}</div>{body}<p class="status" aria-live="polite"></p></div>')
 
 
 def project_entries(view: Dict[str, Any]) -> List[Dict[str, str]]:
