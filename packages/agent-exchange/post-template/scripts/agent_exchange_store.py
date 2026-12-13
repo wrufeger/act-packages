@@ -1,15 +1,12 @@
 """SQLite store of the agent-exchange package: projects, open entries (questions and todos), messages.
 
 Standard library only. One connection per call, guarded by one lock, so the store is safe with a threading HTTP
-server. Only the SHA-256 of a project token is stored; the token itself exists once, as the result of `add_project`.
+server. There is no authentication: a project exists once it has called the server (`register_project`).
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
 import os
 import re
-import secrets
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
@@ -24,17 +21,15 @@ MAX_ITEMS = 200
 MAX_SUBJECT = 200
 MAX_BODY = 20_000
 MAX_ACTIVITY = 1000
-MAX_NAME = 200
-MAX_TOKEN = 256
 MAX_KEPT_MESSAGES = 10_000
 LATEST_MESSAGES = 200
 KINDS = ("question", "todo")
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    token_hash TEXT NOT NULL,
     created TEXT NOT NULL,
     last_seen TEXT,
     activity TEXT NOT NULL DEFAULT '',
@@ -67,20 +62,11 @@ CREATE INDEX IF NOT EXISTS messages_to ON messages (to_project, id);
 
 
 class StoreError(Exception):
-    """A refused call; the text is safe to show to the caller (never contains a token)."""
+    """A refused call; the text is safe to show to the caller."""
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def hash_token(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-
-def env_name(project_id: str) -> str:
-    """Name of the environment variable that holds the token of a project."""
-    return "ACT_AGENT_EXCHANGE_TOKEN_" + re.sub(r"[^A-Z0-9_]", "_", project_id.upper())
 
 
 def default_data_dir() -> Path:
@@ -98,7 +84,7 @@ def git_worktree_of(path: Path) -> Optional[Path]:
 
 
 def check_project_id(value: Any) -> str:
-    if not isinstance(value, str) or not PROJECT_RE.match(value):
+    if not isinstance(value, str) or not PROJECT_RE.fullmatch(value):
         raise StoreError("project id must match ^[a-z0-9][a-z0-9._-]{0,63}$")
     return value
 
@@ -145,8 +131,10 @@ class AgentExchangeStore:
         self.path = self.data_dir / "agent-exchange.db"
         self._lock = threading.Lock()
         with closing(self._connect()) as conn:
+            self._check_version(conn)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     # ------------------------------------------------------------------ plumbing
 
@@ -154,6 +142,17 @@ class AgentExchangeStore:
         conn = sqlite3.connect(str(self.path), timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def _check_version(self, conn: sqlite3.Connection) -> None:
+        """Stop before anything is changed when the database holds tables of another schema version."""
+        tables = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                              ).fetchone()[0]
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if tables and version != SCHEMA_VERSION:
+            raise StoreError(f"the data folder {self.data_dir} holds a database of schema version {version}, this "
+                             f"program needs {SCHEMA_VERSION} (an earlier version kept project tokens there): move or "
+                             "delete that folder, or choose another with --data-dir or ACT_AGENT_EXCHANGE_HOME; "
+                             "nothing was changed")
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -169,17 +168,14 @@ class AgentExchangeStore:
 
     # ------------------------------------------------------------------ projects
 
-    def add_project(self, project_id: str, name: Optional[str] = None) -> str:
-        """Create a project and return its token. The token is not kept anywhere, only its hash."""
+    def register_project(self, project_id: str) -> None:
+        """Create the project on its first call (name = id) and mark it seen now; later calls only mark it seen."""
         check_project_id(project_id)
-        label = _text(name if name else project_id, "name", MAX_NAME, required=True)
-        token = secrets.token_urlsafe(32)
+        stamp = now()
         with self._tx() as conn:
-            if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
-                raise StoreError(f"project {project_id!r} exists already")
-            conn.execute("INSERT INTO projects (id, name, token_hash, created) VALUES (?,?,?,?)",
-                         (project_id, label, hash_token(token), now()))
-        return token
+            conn.execute("INSERT OR IGNORE INTO projects (id, name, created) VALUES (?,?,?)",
+                         (project_id, project_id, stamp))
+            conn.execute("UPDATE projects SET last_seen=? WHERE id=?", (stamp, project_id))
 
     def remove_project(self, project_id: str) -> bool:
         with self._tx() as conn:
@@ -197,23 +193,6 @@ class AgentExchangeStore:
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute("SELECT id, name, created, last_seen FROM projects ORDER BY id").fetchall()
         return [dict(r) for r in rows]
-
-    def authenticate(self, token: str) -> Optional[str]:
-        """The project id of a token, or None. Compares hashes in constant time over all projects."""
-        if not isinstance(token, str) or not token or len(token) > MAX_TOKEN:
-            return None
-        wanted = hash_token(token)
-        found: Optional[str] = None
-        with self._lock, closing(self._connect()) as conn:
-            rows = conn.execute("SELECT id, token_hash FROM projects").fetchall()
-        for row in rows:
-            if hmac.compare_digest(row["token_hash"], wanted):
-                found = row["id"]
-        return found
-
-    def touch(self, project_id: str) -> None:
-        with self._tx() as conn:
-            conn.execute("UPDATE projects SET last_seen=? WHERE id=?", (now(), project_id))
 
     # ------------------------------------------------------------------ entries (project side)
 

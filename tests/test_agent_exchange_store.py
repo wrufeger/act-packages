@@ -1,6 +1,8 @@
 """Tests of the agent exchange store: projects, entries, answers, messages. Everything runs in a temporary folder."""
 from __future__ import annotations
 
+import contextlib
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -14,47 +16,69 @@ import agent_exchange_store  # noqa: E402
 from agent_exchange_store import AgentExchangeStore, StoreError  # noqa: E402
 
 
+def user_version(data_dir: Path) -> int:
+    with contextlib.closing(sqlite3.connect(str(data_dir / "agent-exchange.db"))) as conn:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
 class StoreTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name) / "data"
         self.store = AgentExchangeStore(self.dir)
-        self.token_a = self.store.add_project("alpha", "Alpha")
-        self.token_b = self.store.add_project("beta")
+        self.store.register_project("alpha")
+        self.store.register_project("beta")
 
 
 class ProjectTests(StoreTestCase):
-    def test_token_identifies_project(self) -> None:
-        self.assertEqual(self.store.authenticate(self.token_a), "alpha")
-        self.assertEqual(self.store.authenticate(self.token_b), "beta")
-        self.assertIsNone(self.store.authenticate("wrong"))
-        self.assertIsNone(self.store.authenticate(""))
-        self.assertIsNone(self.store.authenticate("x" * 1000))
-
-    def test_only_hash_in_database_files(self) -> None:
-        blob = b"".join(p.read_bytes() for p in self.dir.iterdir() if p.is_file())
-        self.assertNotIn(self.token_a.encode(), blob)
-        self.assertIn(agent_exchange_store.hash_token(self.token_a).encode(), blob)
-
-    def test_add_validates_and_refuses_duplicates(self) -> None:
-        for bad in ("", "Big", "-x", "a b", "a" * 65, None):
+    def test_register_validates_and_is_idempotent(self) -> None:
+        for bad in ("", "Big", "-x", "a b", "a" * 65, "alpha\n", None):
             with self.assertRaises(StoreError):
-                self.store.add_project(bad)  # type: ignore[arg-type]
-        with self.assertRaises(StoreError):
-            self.store.add_project("alpha")
+                self.store.register_project(bad)  # type: ignore[arg-type]
+        before = {p["id"]: p for p in self.store.list_projects()}
+        self.store.register_project("alpha")
+        after = {p["id"]: p for p in self.store.list_projects()}
+        self.assertEqual(set(after), {"alpha", "beta"})
+        self.assertEqual((after["alpha"]["name"], after["alpha"]["created"]),
+                         (before["alpha"]["name"], before["alpha"]["created"]))
+        self.assertIsNotNone(after["alpha"]["last_seen"])
 
-    def test_remove_project_drops_entries_messages_and_token(self) -> None:
+    def test_schema_version_is_2_and_survives_reopening(self) -> None:
+        self.store.report_state("alpha", [{"id": "Q1", "markdown": "kept"}])
+        self.assertEqual(user_version(self.dir), 2)
+        reopened = AgentExchangeStore(self.dir)
+        view = reopened.project_view("alpha")
+        assert view is not None
+        self.assertEqual([q["id"] for q in view["questions"]], ["Q1"])
+        self.assertEqual(user_version(self.dir), 2)
+
+    def test_old_schema_database_is_refused_and_left_alone(self) -> None:
+        old = Path(self._tmp.name) / "old"
+        old.mkdir()
+        path = old / "agent-exchange.db"
+        with contextlib.closing(sqlite3.connect(str(path))) as conn:
+            conn.execute("CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL, "
+                         "created TEXT NOT NULL, last_seen TEXT, activity TEXT NOT NULL DEFAULT '', activity_at TEXT)")
+            conn.commit()
+        before = path.read_bytes()
+        with self.assertRaises(StoreError) as caught:
+            AgentExchangeStore(old)
+        self.assertIn(str(old), str(caught.exception))
+        self.assertIn("move or delete", str(caught.exception))
+        self.assertEqual(path.read_bytes(), before)  # no migration, no silent change
+        self.assertEqual(user_version(old), 0)
+        with contextlib.closing(sqlite3.connect(str(path))) as conn:
+            self.assertEqual([r[1] for r in conn.execute("PRAGMA table_info(projects)")][2], "token_hash")
+
+    def test_remove_project_drops_entries_and_messages(self) -> None:
         self.store.report_state("alpha", questions=[{"id": "Q1", "markdown": "x"}])
         self.store.send_message("beta", "alpha", "s", "b")
         self.assertTrue(self.store.remove_project("alpha"))
         self.assertFalse(self.store.remove_project("alpha"))
-        self.assertIsNone(self.store.authenticate(self.token_a))
+        self.assertEqual([p["id"] for p in self.store.list_projects()], ["beta"])
         self.assertIsNone(self.store.project_view("alpha"))
         self.assertEqual(self.store.latest_messages(), [])
-
-    def test_env_name(self) -> None:
-        self.assertEqual(agent_exchange_store.env_name("my-app.v2"), "ACT_AGENT_EXCHANGE_TOKEN_MY_APP_V2")
 
     def test_git_worktree_of(self) -> None:
         repo = Path(self._tmp.name) / "repo"

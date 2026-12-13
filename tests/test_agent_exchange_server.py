@@ -11,6 +11,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -37,14 +38,14 @@ class ServerTestCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.data_dir = Path(self._tmp.name) / "data"
         self.store = AgentExchangeStore(self.data_dir)
-        self.tokens = {"alpha": self.store.add_project("alpha", "Alpha App"),
-                       "beta": self.store.add_project("beta")}
-        self.server = AgentExchangeServer(self.store, TEST_PORT, ui_key="test-ui-key")
+        self.server = AgentExchangeServer(self.store, TEST_PORT)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05},
                                        name="agent-exchange-test", daemon=True)
         self.thread.start()
         self.addCleanup(self.server.stop, self.thread)
+        for project in ("alpha", "beta"):  # a project exists once it has called
+            self.assertEqual(self.rpc("ping", project=project)[0], 200)
 
     # -------------------------------------------------------------------------------- helpers
 
@@ -58,16 +59,13 @@ class ServerTestCase(unittest.TestCase):
         finally:
             conn.close()
 
-    def rpc(self, method: str, params: Optional[Dict[str, Any]] = None, project: Optional[str] = "alpha",
-            token: Optional[str] = None, extra: Optional[Dict[str, str]] = None, mid: Any = 1) -> Response:
+    def rpc(self, method: str, params: Optional[Dict[str, Any]] = None, project: str = "alpha",
+            extra: Optional[Dict[str, str]] = None, mid: Any = 1) -> Response:
         headers = {"Content-Type": "application/json", **(extra or {})}
-        bearer = token if token is not None else (self.tokens[project] if project else None)
-        if bearer:
-            headers["Authorization"] = f"Bearer {bearer}"
         message: Dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params or {}}
         if mid is not None:
             message["id"] = mid
-        return self.request("POST", "/mcp", json.dumps(message).encode(), headers)
+        return self.request("POST", f"/mcp/{project}", json.dumps(message).encode(), headers)
 
     def tool(self, name: str, arguments: Optional[Dict[str, Any]] = None, project: str = "alpha") -> Tuple[Any, bool]:
         status, _, raw = self.rpc("tools/call", {"name": name, "arguments": arguments or {}}, project)
@@ -88,33 +86,17 @@ class ServerTestCase(unittest.TestCase):
                 pass
         return (int(data.split(b" ", 2)[1]) if data.startswith(b"HTTP/") else 0), data
 
-    def login(self) -> Dict[str, str]:
-        status, headers, _ = self.request("GET", "/login?key=test-ui-key")
-        self.assertEqual(status, 303)
-        cookie = headers["set-cookie"]
-        for part in ("HttpOnly", "SameSite=Strict", "Path=/"):
-            self.assertIn(part, cookie)
-        return {"Cookie": cookie.split(";")[0]}
-
-    def csrf_of(self, cookie: Dict[str, str], path: str = "/p/alpha") -> str:
-        status, _, raw = self.request("GET", path, headers=cookie)
-        self.assertEqual(status, 200)
-        found = re.search(r'name="csrf" value="([^"]+)"', raw.decode())
-        assert found is not None
-        return found.group(1)
-
-    def post_form(self, path: str, fields: Dict[str, str], cookie: Dict[str, str],
-                  extra: Optional[Dict[str, str]] = None) -> Response:
+    def post_form(self, path: str, fields: Dict[str, str], extra: Optional[Dict[str, str]] = None,
+                  origin: Optional[str] = "local") -> Response:
+        """A form post as the browser sends it; `origin` "local" is this server's own, None sends no Origin."""
         from urllib.parse import urlencode
-        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}",
-                   **cookie, **(extra or {})}
+        headers = {"Content-Type": "application/x-www-form-urlencoded", **(extra or {})}
+        if origin is not None:
+            headers["Origin"] = f"http://127.0.0.1:{self.port}" if origin == "local" else origin
         return self.request("POST", path, urlencode(fields).encode(), headers)
 
     def answer_in_ui(self, entry_id: str, text: str, project: str = "alpha") -> None:
-        cookie = self.login()
-        csrf = self.csrf_of(cookie, f"/p/{project}")
-        status, headers, _ = self.post_form(f"/p/{project}/answer", {"id": entry_id, "answer": text, "csrf": csrf},
-                                            cookie)
+        status, headers, _ = self.post_form(f"/p/{project}/answer", {"id": entry_id, "answer": text})
         self.assertEqual((status, headers["location"]), (303, f"/p/{project}"))
 
 
@@ -190,12 +172,18 @@ class McpTests(ServerTestCase):
         self.assertTrue(self.tool("report_state", {"questions": "nope"})[1])
         self.assertTrue(self.tool("no_such_tool")[1])
 
-    def test_list_projects_and_last_seen(self) -> None:
-        projects, _ = self.tool("list_projects")
-        self.assertEqual({p["id"] for p in projects}, {"alpha", "beta"})
-        self.assertEqual({p["id"]: p["name"] for p in projects}["alpha"], "Alpha App")
-        self.assertIsNotNone({p["id"]: p["last_seen"] for p in projects}["alpha"])
-        self.assertIsNone({p["id"]: p["last_seen"] for p in projects}["beta"])  # beta never called
+    def test_first_call_registers_the_project(self) -> None:
+        self.assertEqual({p["id"] for p in self.tool("list_projects")[0]}, {"alpha", "beta"})
+        text, err = self.tool("send_message", {"to": "gamma", "subject": "s", "body": "b"})
+        self.assertTrue(err)  # gamma never called: stays refused
+        self.assertIn("unknown receiver", text)
+        projects, _ = self.tool("list_projects", project="gamma")  # the first tools/call of gamma
+        by_id = {p["id"]: p for p in projects}
+        self.assertEqual(set(by_id), {"alpha", "beta", "gamma"})
+        self.assertEqual(by_id["gamma"]["name"], "gamma")
+        self.assertIsNotNone(by_id["gamma"]["last_seen"])
+        self.assertFalse(self.tool("send_message", {"to": "gamma", "subject": "s", "body": "b"})[1])
+        self.assertEqual(len(self.tool("read_messages", project="gamma")[0]["messages"]), 1)
 
     def test_one_project_cannot_read_another_projects_entries(self) -> None:
         self.tool("report_state", {"questions": [{"id": "Q1", "markdown": "secret-question"}]})
@@ -209,13 +197,21 @@ class McpTests(ServerTestCase):
 
 
 class GuardTests(ServerTestCase):
-    def test_missing_or_wrong_token_is_401(self) -> None:
-        for kwargs in ({"project": None}, {"token": "wrong-token"}):
-            status, headers, raw = self.rpc("tools/list", **kwargs)  # type: ignore[arg-type]
-            self.assertEqual(status, 401)
-            self.assertEqual(json.loads(raw)["error"]["code"], -32001)
-            self.assertEqual(headers["www-authenticate"], "Bearer")
-        self.assertNotIn(self.tokens["alpha"].encode(), raw)
+    def test_plain_mcp_and_bad_project_id_are_404(self) -> None:
+        bad = ["/mcp", "/mcp/", "/mcp/Big", "/mcp/-x", "/mcp/a%20b", "/mcp/alpha/", "/mcp/alpha/more",
+               "/mcp/" + "a" * 65]
+        for path in bad:
+            for method, body in (("POST", b'{"jsonrpc":"2.0","id":1,"method":"ping"}'), ("GET", None)):
+                status, _, raw = self.request(method, path, body, {"Content-Type": "application/json"})
+                self.assertEqual((path, status), (path, 404))
+                self.assertIn(b"/mcp/<project-id>", raw)
+        self.assertEqual({p["id"] for p in self.store.list_projects()}, {"alpha", "beta"})  # nothing registered
+        self.assertEqual(self.rpc("ping", project="a" * 64)[0], 200)  # the longest valid id
+
+    def test_foreign_host_and_origin_on_mcp_are_403_and_register_nothing(self) -> None:
+        for extra in ({"Host": "evil.example"}, {"Origin": "http://evil.example"}, {"Origin": "null"}):
+            self.assertEqual(self.rpc("ping", project="gamma", extra=extra)[0], 403)
+        self.assertEqual({p["id"] for p in self.store.list_projects()}, {"alpha", "beta"})
 
     def test_foreign_host_and_origin_are_403(self) -> None:
         self.assertEqual(self.rpc("tools/list", extra={"Host": "evil.example"})[0], 403)
@@ -233,38 +229,36 @@ class GuardTests(ServerTestCase):
     def test_non_ascii_digits_in_host_and_length_do_not_break_the_server(self) -> None:
         self.assertEqual(self.raw("GET / HTTP/1.1\nHost: 127.0.0.1:\u00b2")[0], 403)
         self.assertEqual(self.raw(f"GET / HTTP/1.1\nHost: 127.0.0.1:{'9' * 5000}")[0], 403)
-        head = (f"POST /mcp HTTP/1.1\nHost: 127.0.0.1:{self.port}\nContent-Type: application/json\n"
-                f"Authorization: Bearer {self.tokens['alpha']}\nContent-Length: ")
+        head = (f"POST /mcp/alpha HTTP/1.1\nHost: 127.0.0.1:{self.port}\nContent-Type: application/json\n"
+                "Content-Length: ")
         for bad in ("\u00b2", "9" * 5000, "-1"):
             self.assertIn(self.raw(head + bad)[0], (400, 411))
         self.assertEqual(self.rpc("ping")[0], 200)
 
     def test_missing_content_length_is_411(self) -> None:
-        head = (f"POST /mcp HTTP/1.1\nHost: 127.0.0.1:{self.port}\nContent-Type: application/json\n"
-                f"Authorization: Bearer {self.tokens['alpha']}")
+        head = f"POST /mcp/alpha HTTP/1.1\nHost: 127.0.0.1:{self.port}\nContent-Type: application/json"
         self.assertEqual(self.raw(head)[0], 411)
 
     def test_deeply_nested_json_is_a_parse_error(self) -> None:
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.tokens['alpha']}"}
-        status, _, raw = self.request("POST", "/mcp", b"[" * 200000, headers)
+        headers = {"Content-Type": "application/json"}
+        status, _, raw = self.request("POST", "/mcp/alpha", b"[" * 200000, headers)
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(raw)["error"]["code"], -32700)
         self.assertEqual(self.rpc("ping")[0], 200)
 
     def test_body_over_limit_is_413(self) -> None:
         big = b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"' + b"x" * agent_exchange_server.MAX_BODY + b'"}}'
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.tokens['alpha']}"}
-        self.assertEqual(self.request("POST", "/mcp", big, headers)[0], 413)
+        headers = {"Content-Type": "application/json"}
+        self.assertEqual(self.request("POST", "/mcp/alpha", big, headers)[0], 413)
 
     def test_other_methods_and_bad_requests(self) -> None:
         for method in ("GET", "PUT", "DELETE"):
-            status, headers, _ = self.request(method, "/mcp")
+            status, headers, _ = self.request(method, "/mcp/alpha")
             self.assertEqual(status, 405)
             self.assertEqual(headers["allow"], "POST")
-        auth = {"Authorization": f"Bearer {self.tokens['alpha']}"}
-        self.assertEqual(self.request("POST", "/mcp", b"{}", {**auth, "Content-Type": "text/plain"})[0], 415)
-        self.assertEqual(self.request("POST", "/mcp", b"{", {**auth, "Content-Type": "application/json"})[0], 400)
-        self.assertEqual(self.request("POST", "/mcp", b"[]", {**auth, "Content-Type": "application/json"})[0], 400)
+        self.assertEqual(self.request("POST", "/mcp/alpha", b"{}", {"Content-Type": "text/plain"})[0], 415)
+        self.assertEqual(self.request("POST", "/mcp/alpha", b"{", {"Content-Type": "application/json"})[0], 400)
+        self.assertEqual(self.request("POST", "/mcp/alpha", b"[]", {"Content-Type": "application/json"})[0], 400)
         self.assertEqual(self.rpc("ping", extra={"MCP-Protocol-Version": "1999-01-01"})[0], 400)
 
 
@@ -274,98 +268,98 @@ class UiTests(ServerTestCase):
         self.tool("report_state", {"questions": [{"id": "Q1", "markdown": "Plain question"}],
                                    "todos": [{"id": "U1", "markdown": "Plain todo"}]})
 
-    def test_pages_without_cookie_show_no_project_content(self) -> None:
-        for path in ("/", "/p/alpha", "/messages"):
-            status, _, raw = self.request("GET", path)
-            self.assertEqual(status, 401)
-            for text in (b"Alpha App", b"Plain question", b"alpha"):
-                self.assertNotIn(text, raw)
-        self.assertEqual(self.request("GET", "/", headers={"Cookie": "agent_exchange_session=forged"})[0], 401)
-
-    def test_wrong_login_key_sets_no_cookie(self) -> None:
-        for path in ("/login?key=wrong", "/login", "/login?key="):
-            status, headers, _ = self.request("GET", path)
-            self.assertEqual(status, 403)
+    def test_pages_are_served_without_any_cookie(self) -> None:
+        for path, text in (("/", b"alpha"), ("/p/alpha", b"Plain question"), ("/messages", b"Messages")):
+            status, headers, raw = self.request("GET", path)
+            self.assertEqual(status, 200)
+            self.assertIn(text, raw)
             self.assertNotIn("set-cookie", headers)
 
-    def test_browser_form_post_passes_with_same_origin_policy(self) -> None:
-        cookie = self.login()
-        status, headers, _ = self.request("GET", "/p/alpha", headers=cookie)
-        self.assertEqual(headers["referrer-policy"], "same-origin")
-        csrf = self.csrf_of(cookie)
-        fields = {"id": "Q1", "answer": "x", "csrf": csrf}
-        self.assertEqual(self.post_form("/p/alpha/answer", fields, cookie)[0], 303)
-        self.assertEqual(self.post_form("/p/alpha/answer", fields, cookie, {"Origin": "null"})[0], 403)
+    def test_ui_post_origin_rules(self) -> None:
+        status, headers, _ = self.request("GET", "/p/alpha")
+        self.assertEqual(headers["referrer-policy"], "same-origin")  # `no-referrer` would make browsers send Origin: null
+        fields = {"id": "Q1", "answer": "x"}
+        refused = [dict(origin="http://evil.example"), dict(origin="null"), dict(origin=None),
+                   dict(origin=None, extra={"Sec-Fetch-Site": "cross-site"}),
+                   dict(origin=None, extra={"Sec-Fetch-Site": "same-site"}),
+                   dict(origin="null", extra={"Sec-Fetch-Site": "same-origin"})]
+        for kwargs in refused:
+            status, _, raw = self.post_form("/p/alpha/answer", fields, **kwargs)  # type: ignore[arg-type]
+            self.assertEqual((kwargs, status), (kwargs, 403))
+            self.assertTrue(raw.startswith(b"forbidden"))
+        self.assertEqual(self.tool("fetch_answers")[0], [])  # nothing was stored
+        self.assertEqual(self.post_form("/p/alpha/answer", fields)[0], 303)  # local Origin
+        self.assertEqual(self.post_form("/p/alpha/answer", {**fields, "answer": "y"},
+                                        origin=f"http://localhost:{self.port}")[0], 303)
+        self.assertEqual(self.post_form("/p/alpha/answer", {**fields, "answer": "z"}, origin=None,
+                                        extra={"Sec-Fetch-Site": "same-origin"})[0], 303)  # no Origin, same-origin
+        self.assertEqual(self.tool("fetch_answers")[0][0]["answer"], "z")
 
     def test_hostile_activity_and_ui_answer_are_escaped(self) -> None:
         self.tool("report_state", {"activity": "<script>act()</script>"})
         self.answer_in_ui("Q1", "</textarea><script>ans()</script>")
-        cookie = self.login()
         for path in ("/", "/p/alpha"):
-            raw = self.request("GET", path, headers=cookie)[2].decode()
+            raw = self.request("GET", path)[2].decode()
             self.assertNotIn("<script>", raw)
             self.assertIn("&lt;script&gt;act()", raw)
         self.assertIn("&lt;/textarea&gt;&lt;script&gt;ans()", raw)
 
-    def test_pages_with_cookie_and_csp(self) -> None:
-        cookie = self.login()
-        status, headers, raw = self.request("GET", "/", headers=cookie)
+    def test_pages_and_csp(self) -> None:
+        status, headers, raw = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertEqual(headers["content-security-policy"], agent_exchange_server.CSP)
-        self.assertIn(b"Alpha App", raw)
-        _, _, raw = self.request("GET", "/p/alpha", headers=cookie)
+        self.assertIn(b"alpha", raw)
+        _, _, raw = self.request("GET", "/p/alpha")
         self.assertIn(b"Plain question", raw)
         self.assertIn(b"Plain todo", raw)
-        self.assertEqual(self.request("GET", "/p/nobody", headers=cookie)[0], 404)
-        self.assertEqual(self.request("GET", "/messages", headers=cookie)[0], 200)
-
-    def test_post_without_or_with_wrong_csrf_is_refused(self) -> None:
-        cookie = self.login()
-        csrf = self.csrf_of(cookie)
-        for fields in ({"id": "Q1", "answer": "x"}, {"id": "Q1", "answer": "x", "csrf": "wrong"},
-                       {"id": "Q1", "answer": "x", "csrf": ""}):
-            self.assertEqual(self.post_form("/p/alpha/answer", fields, cookie)[0], 403)
-        self.assertEqual(self.post_form("/p/alpha/answer", {"id": "Q1", "answer": "x", "csrf": csrf}, cookie,
-                                        {"Origin": "http://evil.example"})[0], 403)
-        self.assertEqual(self.post_form("/p/alpha/answer", {"id": "Q1", "answer": "x", "csrf": csrf}, {})[0], 401)
-        self.assertEqual(self.tool("fetch_answers")[0], [])
+        self.assertNotIn(b"csrf", raw)
+        self.assertEqual(self.request("GET", "/p/nobody")[0], 404)
+        self.assertEqual(self.request("GET", "/messages")[0], 200)
 
     def test_todo_post_and_entry_errors(self) -> None:
-        cookie = self.login()
-        csrf = self.csrf_of(cookie)
-        status, _, _ = self.post_form("/p/alpha/todo", {"id": "U1", "done": "1", "note": "ok", "csrf": csrf}, cookie)
+        status, _, _ = self.post_form("/p/alpha/todo", {"id": "U1", "done": "1", "note": "ok"})
         self.assertEqual(status, 303)
         answer = self.tool("fetch_answers")[0][0]
         self.assertEqual((answer["id"], answer["done"], answer["note"]), ("U1", True, "ok"))
-        self.assertEqual(self.post_form("/p/alpha/answer", {"id": "Q99", "answer": "x", "csrf": csrf}, cookie)[0], 400)
-        self.assertEqual(self.post_form("/p/alpha/todo", {"id": "Q1", "note": "x", "csrf": csrf}, cookie)[0], 400)
-        self.assertEqual(self.post_form("/p/nobody/answer", {"id": "Q1", "answer": "x", "csrf": csrf}, cookie)[0], 400)
-        self.assertEqual(self.post_form("/p/alpha/other", {"csrf": csrf}, cookie)[0], 404)
+        self.assertEqual(self.post_form("/p/alpha/answer", {"id": "Q99", "answer": "x"})[0], 400)
+        self.assertEqual(self.post_form("/p/alpha/todo", {"id": "Q1", "note": "x"})[0], 400)
+        self.assertEqual(self.post_form("/p/nobody/answer", {"id": "Q1", "answer": "x"})[0], 400)
+        self.assertEqual(self.post_form("/p/alpha/other", {})[0], 404)
 
     def test_markdown_is_escaped(self) -> None:
         evil = '<script>alert("x")</script> & <img src=x onerror=y>'
         self.tool("report_state", {"questions": [{"id": "Q2", "markdown": evil}]})
         self.tool("send_message", {"to": "beta", "subject": "<b>subj</b>", "body": "<script>m()</script>"})
-        cookie = self.login()
         for path in ("/p/alpha", "/messages", "/"):
-            raw = self.request("GET", path, headers=cookie)[2].decode()
+            raw = self.request("GET", path)[2].decode()
             self.assertNotIn("<script>", raw)
             self.assertNotIn("<img", raw)
             self.assertNotIn("<b>subj", raw)
-        page = self.request("GET", "/p/alpha", headers=cookie)[2].decode()
+        page = self.request("GET", "/p/alpha")[2].decode()
         self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &lt;img", page)
 
     def test_answered_entry_shows_waiting_and_new_version(self) -> None:
         self.answer_in_ui("Q1", "first")
-        cookie = self.login()
-        page = self.request("GET", "/p/alpha", headers=cookie)[2].decode()
+        page = self.request("GET", "/p/alpha")[2].decode()
         self.assertIn("waiting for the project (version 1)", page)
         self.answer_in_ui("Q1", "second")
-        page = self.request("GET", "/p/alpha", headers=cookie)[2].decode()
+        page = self.request("GET", "/p/alpha")[2].decode()
         self.assertIn("waiting for the project (version 2)", page)
 
     def test_unknown_path_is_404(self) -> None:
-        self.assertEqual(self.request("GET", "/nothing", headers=self.login())[0], 404)
+        self.assertEqual(self.request("GET", "/nothing")[0], 404)
+
+
+def make_old_database(data_dir: Path) -> Path:
+    """A database as the token version made it: user_version 0 and a token_hash column."""
+    data_dir.mkdir(parents=True)
+    path = data_dir / "agent-exchange.db"
+    with contextlib.closing(sqlite3.connect(str(path))) as conn:
+        conn.execute("CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL, "
+                     "created TEXT NOT NULL, last_seen TEXT, activity TEXT NOT NULL DEFAULT '', activity_at TEXT)")
+        conn.execute("INSERT INTO projects (id, name, token_hash, created) VALUES ('old', 'Old', 'h', 't')")
+        conn.commit()
+    return path
 
 
 class CommandLineTests(unittest.TestCase):
@@ -388,36 +382,48 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("git work tree", err)
         self.assertFalse(target.exists())
 
-    def test_add_list_remove_project_stores_only_hash(self) -> None:
+    def test_list_and_remove_project(self) -> None:
         data = self.root / "data"
         # the temporary folder of a test run may itself lie in a work tree: only the check is switched off here
         with mock.patch.object(agent_exchange_store, "git_worktree_of", return_value=None):
-            code, out, _ = self.run_main("--add-project", "my-app", "--name", "My App", "--port", "8771",
-                                         "--data-dir", str(data))
-            self.assertEqual(code, 0)
-            found = re.search(r"ACT_AGENT_EXCHANGE_TOKEN_MY_APP=(\S+)", out)
-            assert found is not None
-            token = found.group(1)
-            self.assertIn("${ACT_AGENT_EXCHANGE_TOKEN_MY_APP}", out)
-            self.assertIn("http://127.0.0.1:8771/mcp", out)
-            blob = b"".join(p.read_bytes() for p in data.iterdir() if p.is_file())
-            self.assertNotIn(token.encode(), blob)
-            self.assertIn(agent_exchange_store.hash_token(token).encode(), blob)
-            self.assertEqual(AgentExchangeStore(data).authenticate(token), "my-app")
             code, out, _ = self.run_main("--list-projects", "--data-dir", str(data))
-            self.assertIn("my-app\tMy App", out)
-            self.assertNotIn(token, out)
-            self.assertEqual(self.run_main("--add-project", "my-app", "--data-dir", str(data))[0], 1)
-            self.assertEqual(self.run_main("--add-project", "Bad Id", "--data-dir", str(data))[0], 1)
+            self.assertEqual((code, out.strip()), (0, "no project registered"))
+            AgentExchangeStore(data).register_project("my-app")
+            code, out, _ = self.run_main("--list-projects", "--data-dir", str(data))
+            self.assertIn("my-app\tmy-app", out)
             self.assertEqual(self.run_main("--remove-project", "my-app", "--data-dir", str(data))[0], 0)
             self.assertEqual(self.run_main("--remove-project", "my-app", "--data-dir", str(data))[0], 1)
 
     def test_environment_variable_is_the_data_folder(self) -> None:
         data = self.root / "envdata"
+        AgentExchangeStore(data).register_project("env-app")
         with mock.patch.object(agent_exchange_store, "git_worktree_of", return_value=None), \
                 mock.patch.dict(os.environ, {"ACT_AGENT_EXCHANGE_HOME": str(data)}):
-            self.assertEqual(self.run_main("--add-project", "env-app")[0], 0)
-        self.assertIn("env-app", [p["id"] for p in AgentExchangeStore(data).list_projects()])
+            code, out, _ = self.run_main("--list-projects")
+        self.assertEqual(code, 0)
+        self.assertIn("env-app", out)
+
+    def test_old_schema_database_stops_start_and_commands(self) -> None:
+        data = self.root / "olddata"
+        make_old_database(data)
+        with mock.patch.object(agent_exchange_store, "git_worktree_of", return_value=None):
+            for argv in (["--list-projects"], ["--remove-project", "x"], []):
+                code, out, err = self.run_main(*argv, "--data-dir", str(data))
+                self.assertEqual(code, 1)
+                self.assertIn(str(data), err)
+                self.assertIn("move or delete", err)
+                self.assertEqual(out, "")
+
+    def test_start_prints_the_web_address_and_no_login_link(self) -> None:
+        store = AgentExchangeStore(self.root / "data")
+        out = io.StringIO()
+        with mock.patch.object(AgentExchangeServer, "serve_forever", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(agent_exchange_server.cmd_start(store, 0), 0)
+        found = re.search(r"^web page: http://127\.0\.0\.1:(\d+)/$", out.getvalue(), re.MULTILINE)
+        self.assertIsNotNone(found, out.getvalue())
+        self.assertIn("/mcp/<project-id>", out.getvalue())
+        self.assertNotIn("key=", out.getvalue())
 
     def test_port_in_use_gives_clear_message(self) -> None:
         store = AgentExchangeStore(self.root / "data")

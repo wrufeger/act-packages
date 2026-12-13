@@ -15,8 +15,10 @@ A small program (Python standard library only) that the owner starts in a termin
 serves two things: an MCP endpoint, through which the Claude Code sessions of local projects report their open
 questions and todos, fetch the owner's answers and send messages to each other; and a plain web page where the owner
 sees the open questions and todos of every registered project, answers them and reads the messages between projects.
-Everything stays on this machine: the data lives in a folder of its own outside every project, each project has its own
-token, and the assistant never starts the server and never sees a token. The package carries no address list, no
+Everything stays on this machine: the data lives in a folder of its own outside every project, and the assistant never
+starts the server. Each project has its own MCP address, `http://127.0.0.1:<port>/mcp/<project-id>`, and registers itself
+on its first request. There is no authentication: any program of any user on this computer can read and write the stored
+entries and messages; only browsers are kept out, by the Host and Origin checks. The package carries no address list, no
 credential and no project data.
 
 - Rules (`post-template/rules/agent-exchange.md`): `R-agent-exchange-report` (report the open questions and todos, fetch and book
@@ -25,11 +27,10 @@ credential and no project data.
 - Skill (`post-template/skills/agent-exchange-sync/SKILL.md`): `agent-exchange-sync`, one full round: report everything, fetch and
   book the answers, read the messages.
 - Scripts, run from `.act-local/packages/agent-exchange/post-template/scripts/` and not copied into the project:
-  `post-template/scripts/agent_exchange_store.py` (the database: projects, token hashes, entries, answers, messages) and
+  `post-template/scripts/agent_exchange_store.py` (the database: projects, entries, answers, messages) and
   `post-template/scripts/agent_exchange_server.py` (the HTTP server with the MCP endpoint and the web page; also the
-  commands to register and remove a project).
-- Setup: `install.md` (the owner starts the server and registers the project; the main session adds the `.mcp.json`
-  entry after the owner's yes).
+  commands to list and remove a project).
+- Setup: `install.md` (the owner starts the server; the main session adds the `.mcp.json` entry after the owner's yes).
 
 ## settings
 

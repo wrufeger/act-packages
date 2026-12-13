@@ -1,17 +1,18 @@
 ---
 name: agent-exchange-sync
-description: Use when the human says answers are in or asks to sync with the agent exchange server, or at the end of a work step that changed open questions or todos. Runs one full round with the MCP server exchange - report everything, fetch and book the answers, read the messages.
+description: Use when the human says answers are in or asks to sync with the agent exchange server, or at the end of a work step that changed open questions or todos. Runs one full round with the MCP server agent-exchange - report everything, fetch and book the answers, read the messages.
 ---
 
 # Sync with the agent exchange server
 
 Result: the agent exchange server holds this project's current open questions and todos, the human's answers are booked into
 the inbox files and confirmed, and new messages are read. Rules: `R-agent-exchange-report`, `R-agent-exchange-messages`. The server
-is the owner's; never start it.
+is the owner's; never start it. It has no authentication: any program on this computer can read what is sent;
+only browsers are kept out.
 
 1. **Check that it answers.** Call `list_projects`. No answer: tell the owner once that the agent exchange server is not
-   running (the start command is in `.act-local/packages/agent-exchange/install.md`) and stop; a 401 is reported as a refused
-   access (`R-safe-access-refused`), no other token is tried.
+   running (the start command is in `.act-local/packages/agent-exchange/install.md`) and stop; a 403 or 404 is reported as a refused
+   access (`R-safe-access-refused`), no other project id, address or port is tried.
 2. **Fetch the answers.** Call `fetch_answers`. For each item write the answer (question) or the done mark and note
    (todo) into its inbox file, the way an answer given in the file would be booked.
 3. **Confirm.** Call `confirm_answers` with the id and version of each item written. Items under `changed` stay; fetch

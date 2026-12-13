@@ -2,7 +2,9 @@
 
 For the main session, after the owner said yes to the install plan. Work through the steps in order; each ends with a
 check. Only add, never overwrite: a file or entry that exists is extended, not replaced. What only the owner does is
-marked "Owner". The assistant never starts the server, never reads or asks for a token and never reads a secret file.
+marked "Owner". The assistant never starts the server and never reads a secret file. The server has no authentication: any
+program of any user on this computer can read and write the stored entries and messages; only browsers are kept out, by
+the Host and Origin checks.
 
 ## 1. Port
 
@@ -17,34 +19,29 @@ marked "Owner". The assistant never starts the server, never reads or asks for a
   `python .act-local/packages/agent-exchange/post-template/scripts/agent_exchange_server.py` (add `--port <port>` when the port is
   not `8770`). The data folder is `.act-agent-exchange` in the home folder, outside every project; `--data-dir <path>` or the
   environment variable `ACT_AGENT_EXCHANGE_HOME` names another place, never one inside a git work tree. The terminal prints
-  a login link for the web page; it is valid for this run only.
-- Check: the owner confirms that the terminal shows the server listening and the link opens the page.
+  the address of the web page, `http://127.0.0.1:<port>/`. A data folder made by an earlier, token-based version stops the
+  start with a message naming the folder; the owner moves or deletes it (nothing is migrated).
+- Check: the owner confirms that the terminal shows the server listening and the address opens the page.
 
-## 3. Register this project
-
-- Owner: runs `python .act-local/packages/agent-exchange/post-template/scripts/agent_exchange_server.py --add-project <id> --name
-  "<name>"` once per project (id: lower case letters, digits, `.`, `_`, `-`). The command prints a token once and the
-  name of the environment variable, `ACT_AGENT_EXCHANGE_TOKEN_<ID>` (id upper-cased, `-` written as `_`). The owner sets that
-  variable for their user and never pastes the token into a chat or a file of the project.
-- Assistant: asks for nothing but the id and the confirmation that the variable is set.
-- Check: the owner confirms the variable is set; `--list-projects` shows the id (it never prints tokens).
-
-## 4. The MCP entry
+## 3. The MCP entry
 
 - Assistant: proposes this entry for `.mcp.json` and writes it only after the owner's yes (the main session writes it;
-  `R-safe-git-metadata` covers the file for workers). The token is only ever the `${...}` reference, never a value:
+  `R-safe-git-metadata` covers the file for workers). `<project-id>` is the id of this project (lower case letters,
+  digits, `.`, `_`, `-`; at most 64 characters, starting with a letter or digit); the project registers itself under it on
+  its first request. Take the project folder's name in lower case unless the owner names another; before writing,
+  the owner checks on the web page or with `--list-projects` that no other project uses the id yet: two projects with
+  one id share one record and overwrite each other's entries:
 
 ```json
-{"mcpServers": {"agent-exchange": {"type": "http", "url": "http://127.0.0.1:<port>/mcp",
-  "headers": {"Authorization": "Bearer ${ACT_AGENT_EXCHANGE_TOKEN_<ID>}"}}}}
+{"mcpServers": {"agent-exchange": {"type": "http", "url": "http://127.0.0.1:<port>/mcp/<project-id>"}}}
 ```
 
-- Owner: says yes or no; restarts Claude Code from an environment that has the variable, then approves the server
-  when Claude Code asks.
-- Check: after the restart `list_projects` of the MCP server `agent-exchange` returns this project. A 401 is reported with
-  its message (`R-safe-access-refused`), not retried with other values.
+- Owner: says yes or no; restarts Claude Code (no special environment is needed), then approves the server when Claude Code
+  asks.
+- Check: after the restart `list_projects` of the MCP server `agent-exchange` returns this project. A refusal (403 or 404)
+  is reported with its message (`R-safe-access-refused`), not retried with other values.
 
-## 5. First round
+## 4. First round
 
 - Assistant: runs the skill `agent-exchange-sync` once and reports what the server now holds.
 - Owner: opens the web page and sees the project with its open entries.
@@ -52,7 +49,8 @@ marked "Owner". The assistant never starts the server, never reads or asks for a
 
 ## Way back
 
-- Assistant: `python .act/scripts/packages.py remove agent-exchange` (after the plan and the owner's yes), and removes the
-  `agent-exchange` entry from `.mcp.json` after the owner's yes.
-- Owner: stops the server, removes the environment variable, and deletes the data folder (`.act-agent-exchange` in the home
+- Assistant: removes the `agent-exchange` entry from `.mcp.json` first, after the owner's yes (a project removed with
+  `--remove-project` while its entry stays registers again on its next request), then runs
+  `python .act/scripts/packages.py remove agent-exchange` (after the plan and the owner's yes).
+- Owner: stops the server and deletes the data folder (`.act-agent-exchange` in the home
   folder, or the one chosen) if the stored entries and messages are no longer wanted.
